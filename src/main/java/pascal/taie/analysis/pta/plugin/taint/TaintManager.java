@@ -40,12 +40,33 @@ public class TaintManager {
 
     private static final Descriptor TAINT_DESC = () -> "TaintObj";
 
+    /**
+     * typed-taint-filter 轮（2026-11-12）：官方描述串（本类所有 isTaint 判定
+     * 的前缀基线）。带类型标签的污点用 "TaintObj[&lt;TAG&gt;]" 形态，见
+     * {@link TypedTaintFilter}。
+     */
+    public static final String TAINT_DESC_STRING = "TaintObj";
+
     private final HeapModel heapModel;
+
+    /**
+     * provenance-tracking 开关（2026-11-12，默认关）：开时污点对象以
+     * {@link ProvenanceTaintObj} 分配（携带 ProvenancePlugin 单调追加的
+     * 流经方法链）；关时走官方 MockObj 形态 = 官方行为逐字节同一。与
+     * typed-taint-filter 正交：类型标签活在 description，provenance 链
+     * 活在子类字段，可叠加。
+     */
+    private final boolean provenanceTracking;
 
     private final Set<Obj> taintObjs = Sets.newHybridSet();
 
     public TaintManager(HeapModel heapModel) {
+        this(heapModel, false);
+    }
+
+    public TaintManager(HeapModel heapModel, boolean provenanceTracking) {
         this.heapModel = heapModel;
+        this.provenanceTracking = provenanceTracking;
     }
 
     /**
@@ -56,17 +77,41 @@ public class TaintManager {
      * @return the taint object for given source and type.
      */
     public Obj makeTaint(SourcePoint sourcePoint, Type type) {
-        Obj taint = heapModel.getMockObj(TAINT_DESC, sourcePoint, type, false);
+        return makeTaint(sourcePoint, type, null);
+    }
+
+    /**
+     * typed-taint-filter 轮（2026-11-12）：带类型标签的污点创建。{@code tag}
+     * 为 null 时与官方 2-arg 形态逐字节同一（同一 TAINT_DESC 身份）；非 null
+     * 时 description 带类型前缀（"TaintObj[SQL]"），标签随对象身份传播。
+     * 开关关闭时 SourceHandler 侧恒传 null，本方法不改变官方行为。
+     *
+     * @param sourcePoint where the taint is generated
+     * @param type        type of the taint object
+     * @param tag         typed-taint-filter 类型标签（null = 官方无标签形态）
+     * @return the taint object for given source and type.
+     */
+    public Obj makeTaint(SourcePoint sourcePoint, Type type, String tag) {
+        Descriptor desc = tag == null
+                ? TAINT_DESC
+                : TypedTaintFilter.descriptorFor(tag);
+        Obj taint = provenanceTracking
+                ? heapModel.getMockObj(new ProvenanceTaintObj(desc, sourcePoint, type, false))
+                : heapModel.getMockObj(desc, sourcePoint, type, false);
         taintObjs.add(taint);
         return taint;
     }
 
     /**
      * @return true if given obj represents a taint object, otherwise false.
+     *         typed-taint-filter：官方精确 equals 放宽为描述串前缀匹配
+     *         （"TaintObj" 或 "TaintObj[&lt;TAG&gt;]"）——无标签污点（官方
+     *         形态）下谓词逐字节同官方。
      */
     public boolean isTaint(Obj obj) {
         return obj instanceof MockObj mockObj &&
-                mockObj.getDescriptor().equals(TAINT_DESC);
+                TypedTaintFilter.isTaintDescriptor(
+                        mockObj.getDescriptor().string());
     }
 
     /**

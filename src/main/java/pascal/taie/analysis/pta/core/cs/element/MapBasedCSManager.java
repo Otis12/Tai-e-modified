@@ -80,6 +80,12 @@ public class MapBasedCSManager implements CSManager {
     }
 
     @Override
+    public MockPointer getMockPointer(PointerDescriptor descriptor,
+                                      Object allocation, Type type) {
+        return ptrManager.getMockPointer(descriptor, allocation, type);
+    }
+
+    @Override
     public HostPointer getHostPointer(Host host, String category) {
         return ptrManager.getHostPointer(host, category);
     }
@@ -172,6 +178,18 @@ public class MapBasedCSManager implements CSManager {
 
         private final Map<CSObj, ArrayIndex> arrayIndexes = Maps.newMap();
 
+        private final Map<MockPointerKey, MockPointer> mockPointers = Maps.newMap();
+
+        /**
+         * Identity of a {@link MockPointer}. A pointer is identified by its
+         * descriptor, allocation and type, so callers asking for the same
+         * triple obtain the same pointer instance.
+         */
+        private record MockPointerKey(PointerDescriptor descriptor,
+                                      Object allocation,
+                                      Type type) {
+        }
+
         private final TwoKeyMap<Host, String, HostPointer> hostPointers = Maps.newTwoKeyMap();
 
         /**
@@ -202,6 +220,13 @@ public class MapBasedCSManager implements CSManager {
         private HostPointer getHostPointer(Host host, String category) {
             return hostPointers.computeIfAbsent(host, category,
                     (h, c) -> new HostPointer(h, c, counter++));
+        }
+
+        private MockPointer getMockPointer(PointerDescriptor descriptor,
+                                           Object allocation, Type type) {
+            MockPointerKey key = new MockPointerKey(descriptor, allocation, type);
+            return mockPointers.computeIfAbsent(key,
+                    k -> new MockPointer(descriptor, allocation, type, counter++));
         }
 
         private Collection<Var> getVars() {

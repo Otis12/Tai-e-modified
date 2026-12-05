@@ -47,6 +47,7 @@ import pascal.taie.language.classes.JMethod;
 import pascal.taie.language.classes.SignatureMatcher;
 import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.ClassType;
+import pascal.taie.language.type.ReferenceType;
 import pascal.taie.language.type.Type;
 import pascal.taie.language.type.TypeSystem;
 
@@ -202,6 +203,16 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
 
         private List<CallSource> deserializeCallSources(JsonNode node) {
             String methodSig = node.get("method").asText();
+            JsonNode callsitesNode = node.get("callsites");
+            Set<String> callsites = null;
+            if (callsitesNode != null && callsitesNode.isArray()) {
+                callsites = pascal.taie.util.collection.Sets.newSet();
+                for (JsonNode cs : callsitesNode) {
+                    callsites.add(cs.asText());
+                }
+            }
+            Set<String> finalCallsites = callsites;
+            String taintType = optionalTaintType(node.get("taint-type"));
             List<CallSource> result = matcher.getMethods(methodSig).stream().map(method -> {
                 IndexRef indexRef = toIndexRef(method, node.get("index").asText());
                 JsonNode typeNode = node.get("type");
@@ -209,7 +220,7 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
                         ? typeSystem.getType(typeNode.asText())
                         // type not given, retrieve it from method signature
                         : getMethodType(method, indexRef.index());
-                return new CallSource(method, indexRef, type);
+                return new CallSource(method, indexRef, type, finalCallsites, taintType);
             }).toList();
             if (result.isEmpty()) {
                 // if we do not find matched methods with the signature
@@ -221,6 +232,7 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
 
         private List<ParamSource> deserializeParamSources(JsonNode node) {
             String methodSig = node.get("method").asText();
+            String taintType = optionalTaintType(node.get("taint-type"));
             List<ParamSource> result = matcher.getMethods(methodSig).stream().map(method -> {
                 IndexRef indexRef = toIndexRef(method, node.get("index").asText());
                 JsonNode typeNode = node.get("type");
@@ -228,7 +240,15 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
                         ? typeSystem.getType(typeNode.asText())
                         // type not given, retrieve it from method signature
                         : getMethodType(method, indexRef.index());
-                return new ParamSource(method, indexRef, type);
+                // 字段级 source 键（组合轮, 2026-11-13）：条目可选
+                // {@code field: <属性名>}。缺省 = null = 官方对象级注入，
+                // 行为逐字节不变。
+                JsonNode fieldNode = node.get("field");
+                String dtoField = (fieldNode != null
+                        && !fieldNode.asText().isBlank())
+                        ? fieldNode.asText().trim() : null;
+                return new ParamSource(method, indexRef, type, taintType,
+                        dtoField);
             }).toList();
             if (result.isEmpty()) {
                 // if we do not find matched methods with the signature
@@ -240,12 +260,13 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
 
         private List<FieldSource> deserializeFieldSources(JsonNode node) {
             String fieldSig = node.get("field").asText();
+            String taintType = optionalTaintType(node.get("taint-type"));
             List<FieldSource> result = matcher.getFields(fieldSig).stream().map(field -> {
                 JsonNode typeNode = node.get("type");
                 Type type = (typeNode != null)
                         ? typeSystem.getType(typeNode.asText())
                         : field.getType(); // type not given, use field type
-                return new FieldSource(field, type);
+                return new FieldSource(field, type, taintType);
             }).toList();
             if (result.isEmpty()) {
                 // if we do not find matched fields with the signature
@@ -278,9 +299,12 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
                 List<Sink> result = new ArrayList<>();
                 for (JsonNode elem : arrayNode) {
                     String methodSig = elem.get("method").asText();
+                    Type valueType = optionalType(elem.get("value-type"));
+                    boolean appContainerOnly = optionalFlag(elem.get("app-container-only"));
+                    Set<String> taintTypes = optionalTaintTypes(elem.get("taint-type"));
                     List<Sink> sinks = matcher.getMethods(methodSig).stream().map(method -> {
                         IndexRef indexRef = toIndexRef(method, elem.get("index").asText());
-                        return new Sink(method, indexRef);
+                        return new Sink(method, indexRef, valueType, appContainerOnly, taintTypes);
                     }).toList();
                     if (sinks.isEmpty()) {
                         // if we do not find matched methods with the signature
@@ -294,6 +318,52 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
                 // if node is not an instance of ArrayNode, just return an empty set.
                 return List.of();
             }
+        }
+
+        private Type optionalType(JsonNode node) {
+            if (node == null) {
+                return null;
+            }
+            Type type = typeSystem.getType(node.asText());
+            if (type == null) {
+                logger.warn("Unknown type '{}' in taint config filter; ignoring", node.asText());
+            }
+            return type;
+        }
+
+        private boolean optionalFlag(JsonNode node) {
+            return node != null && node.asBoolean(false);
+        }
+
+        /**
+         * typed-taint-filter（2026-11-12）：source 条目的类型标签
+         * ({@code taint-type: SQL}）。缺省 = null = 官方无标签形态。
+         */
+        private String optionalTaintType(JsonNode node) {
+            if (node == null) {
+                return null;
+            }
+            String raw = node.asText();
+            return raw.isBlank() ? null : TypedTaintFilter.normalizeTag(raw);
+        }
+
+        /**
+         * typed-taint-filter（2026-11-12）：sink 条目的接受类型集合
+         * ({@code taint-type: SQL} 或逗号分隔 {@code taint-type: QUERY,TABLE}）。
+         * 缺省 = null = 不过滤（官方行为）。
+         */
+        private Set<String> optionalTaintTypes(JsonNode node) {
+            String raw = optionalTaintType(node);
+            if (raw == null) {
+                return null;
+            }
+            Set<String> types = pascal.taie.util.collection.Sets.newSet();
+            for (String token : raw.split("[,;]")) {
+                if (!token.isBlank()) {
+                    types.add(TypedTaintFilter.normalizeTag(token));
+                }
+            }
+            return types.isEmpty() ? null : types;
         }
 
         /**
@@ -329,17 +399,34 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
                                 for (JsonNode elem : arrayNode) {
                                     String methodSig = elem.get("method").asText();
                                     if (matcher.getMethods(methodSig).isEmpty() && methodSig.contains(invokeMethodFullSig)) {
+                                        boolean appContainerOnly = optionalFlag(elem.get("app-container-only"));
+                                        if (appContainerOnly && !jMethod.isApplication()) {
+                                            continue;
+                                        }
+                                        int index = InvokeUtils.toInt(elem.get("index").asText());
+                                        Type valueType = optionalType(elem.get("value-type"));
+                                        if (valueType != null) {
+                                            pascal.taie.ir.exp.Var arg = InvokeUtils.getVar(il, index);
+                                            if (arg == null || !typeSystem.isSubtype(valueType, arg.getType())) {
+                                                continue;
+                                            }
+                                        }
                                         MockJMethod mockJMethod = new MockJMethod(
                                                 il.getInvokeExp().getMethodRef(),
                                                 pascal.taie.util.collection.Sets.newSet(),
                                                 il);
-                                        int index = InvokeUtils.toInt(elem.get("index").asText());
                                         if (index >= 0 && index >= il.getInvokeExp().getArgCount()){
                                             logger.error("PhantomSink: wrong index!\n<{}>, index: {}", mockJMethod.toString(), index);
                                         }
                                         IndexRef indexRef = new IndexRef(IndexRef.Kind.VAR, index, null);
-                                        PhantomSink phantomSink = new PhantomSink(mockJMethod, indexRef);
-                                        if (seen.add(phantomSink.toString())) {
+                                        PhantomSink phantomSink = new PhantomSink(mockJMethod, indexRef, valueType, appContainerOnly);
+                                        // Dedupe per (call site, index): PhantomSink.toString() is
+                                        // identical for every call site of the same signature, so
+                                        // keying on it kept only the first matching invoke and
+                                        // silently dropped the rest (e.g. a tainted
+                                        // addAttribute call sitting behind an untainted one in
+                                        // the same controller never got checked).
+                                        if (seen.add(System.identityHashCode(il) + "#" + index)) {
                                             result.add(phantomSink);
                                         }
                                     }
@@ -377,6 +464,21 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
                 List<TaintTransfer> result = new ArrayList<>();
                 for (JsonNode elem : arrayNode) {
                     String methodSig = elem.get("method").asText();
+                    // scoped transfer（de-st 轮, 2026-11-16）：条目级可选
+                    // 调用点作用域，与 CallSource 的 callsites 键同型
+                    // （caller 方法签名白名单）+ 黑名单键 exclude-callsites。
+                    // 两者缺省 = null = 全局 = 官方行为，逐字节不变。
+                    // 语句级键（粒度四件套④, 2026-11-16）：callsite-stmts /
+                    // exclude-callsite-stmts（"caller sig@line" 或裸签名）。
+                    // 解析恒在场；求值由 TransferHandler 的
+                    // transfer-stmt-scope 开关门控（关 = 惰性 = dcd933e8 面）。
+                    Set<String> scopeCallers = toCallerSignatureSet(elem.get("callsites"));
+                    Set<String> excludedCallers =
+                            toCallerSignatureSet(elem.get("exclude-callsites"));
+                    Set<String> scopeStmts =
+                            toCallerSignatureSet(elem.get("callsite-stmts"));
+                    Set<String> excludedStmts =
+                            toCallerSignatureSet(elem.get("exclude-callsite-stmts"));
                     List<TaintTransfer> transfers = matcher.getMethods(methodSig).stream().map(method -> {
                         IndexRef from = toIndexRef(method, elem.get("from").asText());
                         IndexRef to = toIndexRef(method, elem.get("to").asText());
@@ -390,10 +492,16 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
                             type = switch (to.kind()) {
                                 case VAR -> varType;
                                 case ARRAY -> ((ArrayType) varType).elementType();
+                                // container content read: the element type is
+                                // unknown at config time, so taints keep the
+                                // type of the target variable (e.g., result).
+                                case ELEMENT -> varType;
                                 case FIELD -> to.field().getType();
                             };
                         }
-                        return new TaintTransfer(method, from, to, type);
+                        return new TaintTransfer(method, from, to, type,
+                                scopeCallers, excludedCallers,
+                                scopeStmts, excludedStmts);
                     }).toList();
                     if (transfers.isEmpty()) {
                         // if we do not find matched methods with the signature
@@ -409,12 +517,40 @@ public class YamlTaintConfigProvider extends TaintConfigProvider {
             }
         }
 
+        /**
+         * scoped transfer 作用域解析（de-st 轮, 2026-11-16）：caller 方法
+         * 签名数组 → 集合（{@link CallSource#callsites} 同型同键）。
+         * 节点缺省/非数组 = null = 无作用域（全局点火，官方行为）。
+         */
+        private static Set<String> toCallerSignatureSet(JsonNode node) {
+            if (node == null || !node.isArray() || node.isEmpty()) {
+                return null;
+            }
+            Set<String> signatures = pascal.taie.util.collection.Sets.newSet();
+            for (JsonNode sig : node) {
+                signatures.add(sig.asText());
+            }
+            return signatures;
+        }
+
         private IndexRef toIndexRef(JMethod method, String text) {
             IndexRef.Kind kind;
             String indexStr;
             if (text.endsWith(ARRAY_SUFFIX)) {
-                kind = IndexRef.Kind.ARRAY;
                 indexStr = text.substring(0, text.length() - ARRAY_SUFFIX.length());
+                Type suffixType = getMethodType(method, InvokeUtils.toInt(indexStr));
+                if (suffixType instanceof ArrayType) {
+                    kind = IndexRef.Kind.ARRAY;
+                } else if (suffixType instanceof ReferenceType) {
+                    // container content access ("base[*]" on a Collection/Map
+                    // receiver): methods cannot be declared on array types, so
+                    // a [*] suffix on a non-array reference type denotes the
+                    // container's pseudo element node.
+                    kind = IndexRef.Kind.ELEMENT;
+                } else {
+                    throw new ConfigException(
+                            "Expected: array or reference type, given: " + suffixType);
+                }
             } else if (text.contains(".")) {
                 kind = IndexRef.Kind.FIELD;
                 indexStr = text.substring(0, text.indexOf('.'));

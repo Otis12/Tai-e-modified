@@ -25,12 +25,27 @@ package pascal.taie.analysis.pta.plugin.taint;
 import pascal.taie.language.classes.JField;
 import pascal.taie.language.type.Type;
 
-public record FieldSource(JField field, Type type)
+import javax.annotation.Nullable;
+
+/**
+ * @param taintType optional typed-taint-filter label stamped on the taint
+ *                  object description ({@code null} = official untagged form).
+ */
+public record FieldSource(JField field, Type type,
+                          @Nullable String taintType)
         implements Source {
+
+    public FieldSource(JField field, Type type) {
+        this(field, type, null);
+    }
 
     @Override
     public String toString() {
-        return String.format("{ kind: \"field\", field: \"%s\", type: \"%s\" }",
+        String base = String.format("{ kind: \"field\", field: \"%s\", type: \"%s\"",
                 field, type);
+        if (taintType != null) {
+            base += ", taintType: \"" + taintType + "\"";
+        }
+        return base + " }";
     }
 }

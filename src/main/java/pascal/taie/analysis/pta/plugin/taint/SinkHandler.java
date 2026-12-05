@@ -39,6 +39,7 @@ import pascal.taie.ir.stmt.Invoke;
 import pascal.taie.ir.stmt.Stmt;
 import pascal.taie.language.classes.JClass;
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.type.Type;
 import pascal.taie.util.collection.MultiMap;
 import pascal.taie.util.collection.MultiMapCollector;
 import pascal.taie.util.collection.Pair;
@@ -57,10 +58,26 @@ public class SinkHandler extends Handler {
     private List<Sink> sinks;
     private List<PhantomSink> phantomSinks;
 
+    /**
+     * typed-taint-filter 开关（默认关）：关时 sink 端类型过滤整体旁路
+     * （即使 sink 条目带 taint-type）= 官方行为面。见 TypedTaintFilter。
+     */
+    private final boolean typedTaintFilter;
+
+    /**
+     * provenance-sink-filter（2026-11-12，默认关）：非 null 时对每条
+     * (taint, sink) 流做链语义过滤——链不含 sink 相关签名即抑制（只在
+     * 本收集点过滤，传播面零改动）。null = 关 = 官方行为面。见
+     * SinkFilterPlugin。
+     */
+    private final SinkFilterPlugin provenanceSinkFilter;
+
     public SinkHandler(HandlerContext context) {
         super(context);
         sinks = context.config().sinks();
         phantomSinks = context.config().phantomSinks();
+        typedTaintFilter = TypedTaintFilter.enabled(solver.getOptions());
+        provenanceSinkFilter = SinkFilterPlugin.fromOptions(solver.getOptions());
     }
 
 
@@ -75,14 +92,11 @@ public class SinkHandler extends Handler {
         for(PhantomSink phantomSink: phantomSinks){
             MockJMethod mockJMethod = phantomSink.method();
             IndexRef indexRef = phantomSink.indexRef();
-//            int index = Integer.parseInt(pair.second().toString());
 
             Invoke invoke = mockJMethod.getInvoke();
             Sink sink = new Sink(mockJMethod,indexRef);
             SinkPoint sinkPoint = new SinkPoint(invoke, indexRef, sink);
             Var var = InvokeUtils.getVar(invoke,indexRef.index());
-//                                        TaintManager taintManager = new TaintManager(solver.getHeapModel()) ;
-//                                        taintManager.isTaint(var);
             Set<Obj> objs = csManager.getCSVarsOf(var)
                     .stream()
                     .flatMap(Pointer::objects)
@@ -90,6 +104,7 @@ public class SinkHandler extends Handler {
                     .collect(Collectors.toUnmodifiableSet());
             taintFlows.addAll(objs.stream()
                     .filter(manager::isTaint)
+                    .filter(obj -> passesProvenance(sink, obj))
                     .map(manager::getSourcePoint)
                     .map(sourcePoint -> new TaintFlow(sourcePoint, sinkPoint))
                     .collect(Collectors.toSet()));
@@ -151,6 +166,31 @@ public class SinkHandler extends Handler {
         return taintFlows;
     }
 
+    /**
+     * Optional per-sink modeling filters (default off): the sink argument's
+     * static type must be a subtype of {@code valueType}, and/or the call
+     * site's container must be application code.
+     */
+    private boolean passesSiteFilters(Invoke sinkCall, Type valueType,
+                                      boolean appContainerOnly, int index) {
+        if (valueType == null && !appContainerOnly) {
+            return true;
+        }
+        if (appContainerOnly) {
+            JMethod container = sinkCall.getContainer();
+            if (container == null || !container.isApplication()) {
+                return false;
+            }
+        }
+        if (valueType != null) {
+            Var arg = InvokeUtils.getVar(sinkCall, index);
+            if (arg == null || !World.get().getTypeSystem().isSubtype(valueType, arg.getType())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public Set<TaintFlow> collectTaintFlows() {
         PointerAnalysisResult result = solver.getResult();
         Set<TaintFlow> taintFlows = Sets.newOrderedSet();
@@ -186,6 +226,9 @@ public class SinkHandler extends Handler {
     private Set<TaintFlow> collectTaintFlows(
             Invoke sinkCall, Sink sink) {
         IndexRef indexRef = sink.indexRef();
+        if (!passesSiteFilters(sinkCall, sink.valueType(), sink.appContainerOnly(), indexRef.index())) {
+            return Set.of();
+        }
         Var arg = InvokeUtils.getVar(sinkCall, indexRef.index());
         SinkPoint sinkPoint = new SinkPoint(sinkCall, indexRef, sink);
         // obtain objects to check for different IndexRef.Kind
@@ -195,7 +238,7 @@ public class SinkHandler extends Handler {
                     .flatMap(Pointer::objects)
                     .map(CSObj::getObject)
                     .collect(Collectors.toUnmodifiableSet());
-            case ARRAY -> csManager.getCSVarsOf(arg)
+            case ARRAY, ELEMENT -> csManager.getCSVarsOf(arg)
                     .stream()
                     .flatMap(Pointer::objects)
                     .map(csManager::getArrayIndex)
@@ -212,9 +255,51 @@ public class SinkHandler extends Handler {
         };
         return objs.stream()
                 .filter(manager::isTaint)
+                .filter(obj -> passesTaintType(sink, obj))
+                .filter(obj -> passesProvenance(sink, obj))
                 .peek(obj -> TaintProvenanceDebug.logSink(sinkCall, sink, obj))
                 .map(manager::getSourcePoint)
                 .map(sourcePoint -> new TaintFlow(sourcePoint, sinkPoint))
                 .collect(Collectors.toSet());
+    }
+
+    /**
+     * typed-taint-filter（2026-11-12）sink 端类型过滤：开关关 / sink 未声明
+     * taint-type = 全通过（官方行为）；开关开且 sink 声明 taint-type 时，
+     * 只放行 description 标签在接受集内的 TaintObj（严格语义：无标签污点
+     * 不通过 typed sink）。见 TypedTaintFilter。
+     */
+    private boolean passesTaintType(Sink sink, Obj obj) {
+        if (sink.taintTypes() == null || !typedTaintFilter) {
+            return true;
+        }
+        boolean passes = TypedTaintFilter.passes(obj, sink.taintTypes());
+        if (!passes) {
+            TypedTaintFilter.logDrop(sink.method().toString(), obj,
+                    TypedTaintFilter.taintTagOf(obj), sink.taintTypes());
+        }
+        return passes;
+    }
+
+    /**
+     * provenance-sink-filter（2026-11-12）sink 端链过滤：null = 关 = 全通过
+     * （官方行为）；开时链中不含 sink 相关签名的污点流被抑制（判定依据 =
+     * 方法名域语义规则，fail-safe：无规则命中的 sink 全通过）。见
+     * SinkFilterPlugin。
+     */
+    private boolean passesProvenance(Sink sink, Obj obj) {
+        if (provenanceSinkFilter == null) {
+            return true;
+        }
+        return provenanceSinkFilter.passes(obj, sink, sink.method().getSignature());
+    }
+
+    /**
+     * @return the sink-side provenance filter bound at construction
+     * ({@code null} = switch off), exposed so {@link TaintAnalysis} can dump
+     * its suppressed/passed accounting together with the chain statistics.
+     */
+    public SinkFilterPlugin getProvenanceSinkFilter() {
+        return provenanceSinkFilter;
     }
 }

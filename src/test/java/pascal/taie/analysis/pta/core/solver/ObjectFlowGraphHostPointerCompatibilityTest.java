@@ -34,6 +34,8 @@ import pascal.taie.analysis.pta.core.cs.element.CSObj;
 import pascal.taie.analysis.pta.core.cs.element.CSVar;
 import pascal.taie.analysis.pta.core.cs.element.HostPointer;
 import pascal.taie.analysis.pta.core.cs.element.InstanceField;
+import pascal.taie.analysis.pta.core.cs.element.MockPointer;
+import pascal.taie.analysis.pta.core.cs.element.PointerDescriptor;
 import pascal.taie.analysis.pta.core.cs.element.Pointer;
 import pascal.taie.analysis.pta.core.cs.element.StaticField;
 import pascal.taie.analysis.pta.core.heap.Descriptor;
@@ -120,6 +122,12 @@ class ObjectFlowGraphHostPointerCompatibilityTest {
 
         @Override
         public HostPointer getHostPointer(Host host, String category) {
+            throw unsupported();
+        }
+
+        @Override
+        public MockPointer getMockPointer(PointerDescriptor descriptor,
+                                          Object allocation, Type type) {
             throw unsupported();
         }
 

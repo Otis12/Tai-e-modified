@@ -16,18 +16,23 @@ dependencies {
     implementation("org.apache.logging.log4j:log4j-core:2.23.1")
     // Process YAML configuration files
     implementation("com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.17.2")
-    // Use Soot as frontend
-    implementation(files("lib/sootclasses-trunk-jar-with-dependencies.jar"))
-//    "org.soot-oss:soot:4.4.1".let {
-//        // Disable transitive dependencies from Soot in compile classpath
-//        compileOnly(it) { isTransitive = false }
-//        testCompileOnly(it) { isTransitive = false }
-//        runtimeOnly(it)
-//    }
+    // Use stock Soot 4.4.1 as frontend. The former
+    // lib/sootclasses-modified.jar overlay (soot.Main / soot.PackManager /
+    // soot.JastAddJ.*) only existed to support reading *Java source* as input,
+    // which this project no longer does.
+    "org.soot-oss:soot:4.4.1".let {
+        // Disable transitive dependencies from Soot in compile classpath
+        compileOnly(it) { isTransitive = false }
+        testCompileOnly(it) { isTransitive = false }
+        runtimeOnly(it)
+    }
     // Use ASM to read Java class files
     implementation("org.ow2.asm:asm:9.4")
-    // Eliminate SLF4J warning
-    implementation("org.slf4j:slf4j-nop:2.0.13")
+    // Bridge SLF4J -> log4j2 so that plugins logging through SLF4J (e.g. the
+    // Spring DI/WEC analyses) land in the same log4j2.yml configuration as the
+    // rest of the analysis instead of being silently dropped.
+    implementation("org.slf4j:slf4j-api:2.0.13")
+    implementation("org.apache.logging.log4j:log4j-slf4j2-impl:2.23.1")
     // JSR305, for javax.annotation
     implementation("com.google.code.findbugs:jsr305:3.0.2")
 
@@ -62,7 +67,6 @@ task("fatJar", type = Jar::class) {
 
 tasks.jar {
     from("COPYING", "COPYING.LESSER")
-    from(zipTree("lib/sootclasses-modified.jar"))
     destinationDirectory.set(rootProject.layout.buildDirectory)
     manifest {
         attributes["Tai-e-Version"] = projectVersion

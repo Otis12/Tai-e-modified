@@ -78,6 +78,17 @@ public interface HeapModel extends Indexer<Obj> {
     }
 
     /**
+     * Registers an externally constructed {@link MockObj} subclass (taint
+     * provenance probe): deduplicated and indexed like the classic
+     * overloads. Implemented by {@link AbstractHeapModel}; callers on the
+     * official (probe-off) path never reach it.
+     *
+     * @param prototype a fully constructed {@link MockObj} subclass instance
+     * @return the canonical (deduplicated, indexed) instance
+     */
+    <T extends MockObj> T getMockObj(T prototype);
+
+    /**
      * @return all objects in this heap model.
      */
     Collection<Obj> getObjects();

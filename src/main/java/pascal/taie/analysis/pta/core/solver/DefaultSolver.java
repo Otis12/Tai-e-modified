@@ -29,6 +29,7 @@ import pascal.taie.analysis.graph.callgraph.CallGraphs;
 import pascal.taie.analysis.graph.callgraph.CallKind;
 import pascal.taie.analysis.graph.callgraph.Edge;
 import pascal.taie.analysis.graph.flowgraph.FlowKind;
+import pascal.taie.analysis.pta.PointerAnalysis;
 import pascal.taie.analysis.pta.PointerAnalysisResult;
 import pascal.taie.analysis.pta.PointerAnalysisResultImpl;
 import pascal.taie.analysis.pta.core.cs.CSCallGraph;
@@ -47,11 +48,10 @@ import pascal.taie.analysis.pta.core.heap.Descriptor;
 import pascal.taie.analysis.pta.core.heap.HeapModel;
 import pascal.taie.analysis.pta.core.heap.MockObj;
 import pascal.taie.analysis.pta.core.heap.Obj;
-import pascal.taie.analysis.pta.core.solver.profile.PtaHeavyMethodProfiler;
 import pascal.taie.analysis.pta.core.solver.summary.SummaryManager;
-import pascal.taie.analysis.pta.core.solver.summary.JdkBoundaryClassifier;
 import pascal.taie.analysis.pta.plugin.Plugin;
 import pascal.taie.analysis.pta.plugin.taint.TaintProvenanceDebug;
+import pascal.taie.analysis.pta.plugin.taint.TaintSplitGate;
 import pascal.taie.analysis.pta.pts.PointsToSet;
 import pascal.taie.analysis.pta.pts.PointsToSetFactory;
 import pascal.taie.config.AnalysisOptions;
@@ -127,6 +127,12 @@ public class DefaultSolver implements Solver {
     private final boolean onlyApp;
 
     /**
+     * taint-aware-split 探针开关（默认关）：开时 addPFGEdge 对目标为
+     * MergedObj 键控 per-object 节点的边入侧过滤 TaintObj。
+     */
+    private final boolean taintAwareSplit;
+
+    /**
      * Time limit for pointer analysis (in seconds).
      */
     private final long timeLimit;
@@ -162,11 +168,6 @@ public class DefaultSolver implements Solver {
 
     private PointerAnalysisResult result;
 
-    private final JdkBoundaryClassifier jdkBoundaryClassifier;
-
-    private PtaHeavyMethodProfiler heavyMethodProfiler;
-
-
 
     @SuppressWarnings("unchecked")
     public DefaultSolver(AnalysisOptions options, HeapModel heapModel,
@@ -182,10 +183,16 @@ public class DefaultSolver implements Solver {
                 (List<String>) options.get("propagate-types"),
                 typeSystem);
         onlyApp = options.getBoolean("only-app");
-        jdkBoundaryClassifier = new JdkBoundaryClassifier(
-                (List<String>) options.get("jdk-boundary-extra-includes"),
-                (List<String>) options.get("jdk-boundary-extra-excludes"));
         timeLimit = options.getInt("time-limit");
+        // taint-aware-split 探针（2026-11-11，dataease PATH-EXPORT/PATH-FONT
+        // FP 簇）：开关开时，目标为 MergedObj 键控的 per-object 节点的 PFG 边
+        // 在入边侧过滤 TaintObj（干净对象照常流动，调用图/可达性不动）。
+        // 默认关 = 与官方 jar 逐字节同行为。见 TaintSplitGate。
+        taintAwareSplit = TaintSplitGate.enabled(options);
+        if (taintAwareSplit) {
+            logger.info("[taint-aware-split] gate enabled: taint objects are "
+                    + "not propagated into merged-object-keyed nodes");
+        }
     }
 
     @Override
@@ -264,9 +271,16 @@ public class DefaultSolver implements Solver {
         reachableMethods = Sets.newSet();
         initializedClasses = Sets.newSet();
         ignoredMethods = Sets.newSet();
+        // Eagerly load the ignore list before any plugin onStart: entry
+        // points are injected synchronously during onStart (solver
+        // addEntryPoint -> addCSMethod), so a method listed in
+        // ignored-methods-file must already be ignored when the entry-point
+        // plugins run, regardless of where the file-consuming plugin sits in
+        // the plugin list. Runs without the option load nothing.
+        ignoredMethods.addAll(
+                PointerAnalysis.loadIgnoredMethodsFile(
+                        options.getString("ignored-methods-file")));
         stmtProcessor = new StmtProcessor();
-        heavyMethodProfiler =
-                new PtaHeavyMethodProfiler(options, jdkBoundaryClassifier);
 
         isTimeout = false;
         if (timeLimit != UNLIMITED) {
@@ -361,7 +375,6 @@ public class DefaultSolver implements Solver {
         }
         PointsToSet diff = getPointsToSetOf(pointer).addAllDiff(pointsToSet);
         if (!diff.isEmpty()) {
-            heavyMethodProfiler.recordPropagate(pointer, diff);
             TaintProvenanceDebug.logPropagate("DefaultSolver", pointer, diff);
             pointerFlowGraph.getOutEdgesOf(pointer).forEach(edge -> {
                 Pointer target = edge.target();
@@ -388,7 +401,7 @@ public class DefaultSolver implements Solver {
             Var fromVar = store.getRValue();
             if (propTypes.isAllowed(fromVar)) {
                 CSVar from = csManager.getCSVar(context, fromVar);
-                //javaparser debug: resolveNullable 避免解析失败
+                // 防御性解析：符号可能无法解析
                 JField field = store.getFieldRef().resolveNullable();
                 if (field == null) continue;
                 pts.forEach(baseObj -> {
@@ -415,7 +428,7 @@ public class DefaultSolver implements Solver {
             Var toVar = load.getLValue();
             if (propTypes.isAllowed(toVar)) {
                 CSVar to = csManager.getCSVar(context, toVar);
-                //javaparser debug: resolveNullable 避免解析失败
+                // 防御性解析：符号可能无法解析
                 JField field = load.getFieldRef().resolveNullable();
                 if (field == null) continue;
                 pts.forEach(baseObj -> {
@@ -522,7 +535,6 @@ public class DefaultSolver implements Solver {
             // process new call edge
             CSMethod csCallee = edge.getCallee();
             addCSMethod(csCallee);
-            heavyMethodProfiler.recordCallEdge(edge);
             if (edge.getKind() != CallKind.OTHER
                     && !isIgnored(csCallee.getMethod())) {
                 Context callerCtx = edge.getCallSite().getContext();
@@ -572,6 +584,13 @@ public class DefaultSolver implements Solver {
     protected boolean isIgnored(JMethod method) {
         return ignoredMethods.contains(method) ||
                 onlyApp && !method.isApplication();
+    }
+
+    @Override
+    public boolean isMethodIgnored(JMethod method) {
+        // null guard: plugins may query before initialize() fills the set
+        // (setSolver runs ahead of solve()); pre-init nothing is ignored.
+        return ignoredMethods != null && isIgnored(method);
     }
 
     /**
@@ -633,8 +652,6 @@ public class DefaultSolver implements Solver {
                 // obtain context-sensitive heap object
                 NewExp rvalue = stmt.getRValue();
                 Obj obj = heapModel.getObj(stmt);
-                heavyMethodProfiler.recordAllocation(
-                        csMethod.getMethod(), obj);
                 Context heapContext = contextSelector.selectHeapContext(csMethod, obj);
                 addVarPointsTo(context, stmt.getLValue(), heapContext, obj);
                 if (rvalue instanceof NewMultiArray) {
@@ -746,7 +763,7 @@ public class DefaultSolver implements Solver {
             @Override
             public Void visit(LoadField stmt) {
                 if (stmt.isStatic() && propTypes.isAllowed(stmt.getRValue())) {
-                    //javaparser debug: resolveNullable 避免解析失败
+                    // 防御性解析：符号可能无法解析
                     JField field = stmt.getFieldRef().resolveNullable();
                     if (field == null) return null;
                     StaticField sfield = csManager.getStaticField(field);
@@ -762,7 +779,7 @@ public class DefaultSolver implements Solver {
             @Override
             public Void visit(StoreField stmt) {
                 if (stmt.isStatic() && propTypes.isAllowed(stmt.getRValue())) {
-                    //javaparser debug: resolveNullable 避免解析失败
+                    // 防御性解析：符号可能无法解析
                     JField field = stmt.getFieldRef().resolveNullable();
                     if (field == null) return null;
                     StaticField sfield = csManager.getStaticField(field);
@@ -826,9 +843,11 @@ public class DefaultSolver implements Solver {
 
     @Override
     public void addPFGEdge(PointerFlowEdge edge, Transfer transfer) {
+        if (taintAwareSplit) { // taint-aware-split 探针（默认关）：见 TaintSplitGate
+            transfer = TaintSplitGate.gate(edge.target(), transfer, this);
+        }
         edge = pointerFlowGraph.addEdge(edge);
         if (edge != null && edge.addTransfer(transfer)) {
-            heavyMethodProfiler.recordPFGEdge(edge);
             PointsToSet sourceSet = getPointsToSetOf(edge.source());
             PointsToSet targetSet = transfer.apply(edge, sourceSet);
             TaintProvenanceDebug.logEdge("DefaultSolver", edge, sourceSet, targetSet);
@@ -840,8 +859,20 @@ public class DefaultSolver implements Solver {
 
     @Override
     public void addEntryPoint(EntryPoint entryPoint) {
-        Context entryCtx = contextSelector.getEmptyContext();
         JMethod entryMethod = entryPoint.method();
+        if (ignoredMethods.contains(entryMethod)) {
+            // An explicitly ignored method must keep its immunity even when
+            // some plugin declares it an entry point: entry semantics (the
+            // call-graph entry mark, the synthetic this/param/field/array
+            // objects and the body analysis triggered by addCSMethod below)
+            // are all skipped, so the body behaves as if it had never been
+            // declared reachable. Only the explicit ignore list takes part:
+            // the only-app clause of isIgnored(JMethod) must not change how
+            // entry points of runs that configure no ignore file are handled.
+            logger.info("Skipped entry point of ignored method: {}", entryMethod);
+            return;
+        }
+        Context entryCtx = contextSelector.getEmptyContext();
         CSMethod csEntryMethod = csManager.getCSMethod(entryCtx, entryMethod);
         callGraph.addEntryMethod(csEntryMethod);
         addCSMethod(csEntryMethod);
@@ -887,11 +918,8 @@ public class DefaultSolver implements Solver {
             // process new reachable context-sensitive method
             JMethod method = csMethod.getMethod();
             if (isIgnored(method)) {
-                heavyMethodProfiler.recordReachableMethod(method, false,
-                        ignoredReason(method));
                 return;
             }
-            heavyMethodProfiler.recordReachableMethod(method, true, null);
             processNewMethod(method);
             addStmts(csMethod, method.getIR().getStmts());
             plugin.onNewCSMethod(csMethod);
@@ -957,29 +985,7 @@ public class DefaultSolver implements Solver {
             result = new PointerAnalysisResultImpl(
                     propTypes, csManager, heapModel,
                     callGraph, pointerFlowGraph);
-            Map<String, String> profilingArtifacts =
-                    heavyMethodProfiler.writeArtifacts();
-            result.storeResult(SummarySolver.PTA_PROFILING_ARTIFACTS_KEY,
-                    profilingArtifacts);
-            result.storeResult(SummarySolver.PTA_CI_METHOD_PROFILE_PATH_KEY,
-                    profilingArtifacts.get("pta_ci_method_profile"));
-            result.storeResult(SummarySolver.PTA_METHOD_CG_PTA_METRICS_PATH_KEY,
-                    profilingArtifacts.get("pta_method_cg_pta_metrics"));
-            result.storeResult(SummarySolver.PTA_HEAVY_POLLUTING_METHODS_PATH_KEY,
-                    profilingArtifacts.get("pta_heavy_polluting_methods"));
-            result.storeResult(
-                    SummarySolver.PTA_HEAVY_POLLUTING_METHODS_MARKDOWN_PATH_KEY,
-                    profilingArtifacts.get(
-                            "pta_heavy_polluting_methods_markdown"));
-            result.storeResult(SummarySolver.PTA_HEAVY_METHOD_CALLGRAPH_PATH_KEY,
-                    profilingArtifacts.get("pta_heavy_method_callgraph"));
-            result.storeResult(SummarySolver.PTA_TOP_POLLUTING_METHODS_PATH_KEY,
-                    profilingArtifacts.get("pta_top_polluting_methods"));
         }
         return result;
-    }
-
-    private String ignoredReason(JMethod method) {
-        return onlyApp && !method.isApplication() ? "ONLY_APP" : "IGNORED";
     }
 }

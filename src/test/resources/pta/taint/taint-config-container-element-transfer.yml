@@ -1,0 +1,12 @@
+sources:
+  - { kind: call, method: "<SourceSink: java.lang.String source()>", index: result }
+
+sinks:
+  - { method: "<SourceSink: void sink(java.lang.String)>", index: 0 }
+
+transfers:
+  # write taint into the container's pseudo element node (Box is a class,
+  # NOT an array — exercises IndexRef.Kind.ELEMENT)
+  - { method: "<Box: void put(java.lang.Object)>", from: 0, to: "base[*]" }
+  # read the container's pseudo element node into the result variable
+  - { method: "<Box: java.lang.String get()>", from: "base[*]", to: result }

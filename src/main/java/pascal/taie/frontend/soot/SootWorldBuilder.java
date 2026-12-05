@@ -91,8 +91,11 @@ public class SootWorldBuilder extends AbstractWorldBuilder {
         // set Soot options
         soot.options.Options.v().set_output_dir(
                 new File(options.getOutputDir(), "sootOutput").toString());
+        // The analysis never consumes Soot's textual output; leaving this at
+        // "jimple" makes every run dump one .jimple file per processed class
+        // (478 files / 11 MB for JeecgBoot) into <output-dir>/sootOutput.
         soot.options.Options.v().set_output_format(
-                soot.options.Options.output_format_jimple);
+                soot.options.Options.output_format_none);
         soot.options.Options.v().set_keep_line_number(true);
         soot.options.Options.v().set_app(true);
         // exclude jdk classes from application classes
@@ -126,13 +129,6 @@ public class SootWorldBuilder extends AbstractWorldBuilder {
                 "wjtp.tai-e", new SceneTransformer() {
             @Override
             protected void internalTransform(String phaseName, Map<String, String> opts) {
-                // 在 Soot 真正运行时检测 Java 源文件模式
-                // 此时 src_prec 已经被正确设置
-                int srcPrec = soot.options.Options.v().src_prec();
-                // src_prec_java = 4, 只检查这一个值
-                boolean isJavaSource = (srcPrec == soot.options.Options.src_prec_java);
-                Converter.setJavaSourceMode(isJavaSource);
-                
                 builder.build(options, Scene.v());
             }
         });

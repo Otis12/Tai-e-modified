@@ -24,6 +24,7 @@ package pascal.taie.language.type;
 
 import pascal.taie.language.classes.ClassHierarchy;
 import pascal.taie.language.classes.ClassNames;
+import pascal.taie.language.classes.JClass;
 import pascal.taie.language.classes.JClassLoader;
 import pascal.taie.util.AnalysisException;
 
@@ -177,9 +178,19 @@ public class TypeSystemImpl implements TypeSystem {
             return supertype instanceof ReferenceType;
         } else if (subtype instanceof ClassType) {
             if (supertype instanceof ClassType) {
-                return hierarchy.isSubclass(
-                        ((ClassType) supertype).getJClass(),
-                        ((ClassType) subtype).getJClass());
+                JClass superClass = ((ClassType) supertype).getJClass();
+                JClass subClass = ((ClassType) subtype).getJClass();
+                if (superClass == null || subClass == null) {
+                    // One side is a phantom class type with no hierarchy
+                    // information (e.g. a library functional interface that a
+                    // lambda implements when the library is not on the class
+                    // path). Asserting a relation would be a guess, and this
+                    // used to NPE inside ClassHierarchyImpl.isSubclass. The
+                    // only relation that holds universally is subtyping of
+                    // java.lang.Object.
+                    return supertype == OBJECT;
+                }
+                return hierarchy.isSubclass(superClass, subClass);
             }
         } else if (subtype instanceof ArrayType) {
             if (supertype instanceof ClassType) {

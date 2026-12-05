@@ -109,4 +109,17 @@ public class ContextSelectorFactory {
     public static ContextSelector makeGuidedSelector(Map<JMethod, String> csMap) {
         return new GuidedSelector(csMap);
     }
+
+    /**
+     * 调用点级选择性上下文选择器（粒度四件套①, 2026-11-16）。
+     * 表项从方法级 {@code (method)} 加维到 {@code (method, callsite-set)}：
+     * 表内方法的白名单调用点（{@link CallsiteScope}，caller 签名或
+     * {@code sig@line} 语句级）获得 cs 变体上下文，其余调用点与表外
+     * 方法保持 CI。表为空时调用方不应装配本选择器（官方 plain selector，
+     * 行为逐字节不变）。
+     */
+    public static ContextSelector makeCallsiteSelectiveSelector(
+            String cs, Map<JMethod, CallsiteScope> table) {
+        return new CallsiteSelectiveSelector(makePlainSelector(cs), table);
+    }
 }

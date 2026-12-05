@@ -26,6 +26,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import pascal.taie.ir.DefaultIR;
 import pascal.taie.ir.IR;
+import pascal.taie.ir.IRBuildHelper;
 import pascal.taie.ir.exp.ArithmeticExp;
 import pascal.taie.ir.exp.ArrayAccess;
 import pascal.taie.ir.exp.ArrayLengthExp;
@@ -206,7 +207,13 @@ class MethodIRBuilder extends AbstractStmtSwitch<Void> {
     }
 
     IR build() {
-        SootMethod m = (SootMethod) method.getMethodSource();
+        Object methodSource = method.getMethodSource();
+        if (!(methodSource instanceof SootMethod m)) {
+            // Synthetic methods (e.g. the Spring container method created by
+            // Tai-e's Spring DI plugin) have no Soot body. They start out as an
+            // empty IR instead of failing the whole analysis.
+            return new IRBuildHelper(method).buildEmpty();
+        }
         Body body = m.retrieveActiveBody();
         m.releaseActiveBody(); // release body to save memory
         varManager = new VarManager(method, converter);

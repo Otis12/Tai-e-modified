@@ -1,0 +1,7 @@
+sources:
+  - kind: call
+    method: "<TaintCallSitesDefault: java.lang.String source()>"
+    index: "result"
+
+sinks:
+  - { method: "<TaintCallSitesDefault: void sink(java.lang.String)>", index: 0 }

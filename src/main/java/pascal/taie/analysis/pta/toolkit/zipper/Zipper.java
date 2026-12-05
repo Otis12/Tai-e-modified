@@ -186,7 +186,12 @@ public class Zipper {
         if (isExpress) {
             int accPts = 0;
             for (JMethod m : pcms) {
-                accPts += methodPts.get(m).intValue();
+                // a pcm may have no variables with non-empty points-to sets,
+                // in which case it is absent from methodPts and contributes 0
+                MutableInt pts = methodPts.get(m);
+                if (pts != null) {
+                    accPts += pts.intValue();
+                }
             }
             if (accPts > pcmThreshold) {
                 // clear precision-critical method group whose accumulative

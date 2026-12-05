@@ -110,40 +110,11 @@ import static pascal.taie.util.collection.Maps.newConcurrentMap;
  * Converts Soot classes to Tai-e's representation.
  */
 public class Converter {
-    //javaparser debug
     private static final Logger logger = LoggerFactory.getLogger(Converter.class);
 
     private final JClassLoader loader;
 
     private final TypeSystem typeSystem;
-
-    /**
-     * 标记当前是否使用 JavaParser 处理 Java 源文件。
-     * 由 Soot 前端在初始化时设置。
-     */
-    private static volatile boolean javaSourceMode = false;
-
-    /**
-     * 设置 Java 源文件模式标志。
-     * 应在 Soot 初始化时调用。
-     *
-     * @param enabled true 表示正在处理 Java 源文件
-     */
-    public static void setJavaSourceMode(boolean enabled) {
-        javaSourceMode = enabled;
-        logger.info("Converter: Java source mode set to {}", enabled);
-    }
-
-    /**
-     * Check if the current Soot processing mode is using Java source files (JavaParser mode).
-     * When processing Java source files via JavaParser, field resolution may fail due to
-     * phantom field type mismatches. This method allows conditional handling of such cases.
-     *
-     * @return true if processing Java source files
-     */
-    public static boolean isJavaSourceMode() {
-        return javaSourceMode;
-    }
 
     // Following four maps may be concurrently written during IR construction,
     // thus we use concurrent map to ensure their thread-safety.
@@ -230,62 +201,6 @@ public class Converter {
                     sootMethod
             );
         });
-
-        //javaparser debug start
-//        return methodMap.computeIfAbsent(sootMethod, m -> {
-//            try {
-//                logger.debug("javaparser debug: Taie convertMethod() 开始转换: {}", m.getSignature());
-//
-//                List<Type> paramTypes = Lists.map(
-//                        m.getParameterTypes(), this::convertType);
-//                logger.debug("javaparser debug: 参数类型转换完成: {} 个参数", paramTypes.size());
-//
-//                Type returnType = convertType(m.getReturnType());
-//                logger.debug("  返回类型转换完成: {}", returnType);
-//
-//                List<ClassType> exceptions = Lists.map(
-//                        m.getExceptions(),
-//                        sc -> (ClassType) convertType(sc.getType()));
-//                logger.debug("  异常列表转换完成: {} 个异常", exceptions.size());
-//
-//                // TODO: convert attributes
-//                JMethod jMethod = new JMethod(convertClass(m.getDeclaringClass()),
-//                        m.getName(), Modifiers.convert(m.getModifiers()),
-//                        paramTypes, returnType, exceptions,
-//                        convertGSignature(sootMethod),
-//                        convertAnnotations(sootMethod),
-//                        convertParamAnnotations(sootMethod),
-//                        convertParamNames(sootMethod),
-//                        sootMethod
-//                );
-//                logger.debug("  convertMethod() 成功: {}", m.getSignature());
-//                return jMethod;
-//            } catch (Exception e) {
-//                // 记录到问题跟踪器
-//                try {
-//                    soot.javaparser.JavaParserProblemTracker.getInstance()
-//                        .recordTaieConversionError(
-//                            m.getDeclaringClass().getName(),
-//                            m.getSignature(),
-//                            e.getMessage(),
-//                            getStackTraceString(e)
-//                        );
-//                } catch (Throwable ignored) {
-//                    // 忽略问题跟踪器可能的错误，不影响主流程
-//                }
-//
-//                logger.warn("convertMethod() 转换失败: {} - {}", m.getSignature(), e.getMessage());
-//                throw new RuntimeException("Failed to convert method: " + m.getSignature(), e);
-//            }
-//        });
-        //javaparser debug end
-
-    }
-
-    private static String getStackTraceString(Throwable e) {
-        java.io.StringWriter sw = new java.io.StringWriter();
-        e.printStackTrace(new java.io.PrintWriter(sw));
-        return sw.toString();
     }
 
     FieldRef convertFieldRef(SootFieldRef sootFieldRef) {
@@ -491,4 +406,3 @@ public class Converter {
         return null;
     }
 }
-

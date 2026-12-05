@@ -29,6 +29,7 @@ import pascal.taie.ir.exp.Var;
 import pascal.taie.ir.stmt.Invoke;
 import pascal.taie.language.classes.JField;
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.type.Type;
 import pascal.taie.util.Indexer;
 
 import java.util.Collection;
@@ -74,6 +75,12 @@ public interface CSManager {
      * @return the corresponding ArrayIndex pointer for given array object.
      */
     ArrayIndex getArrayIndex(CSObj array);
+
+    /**
+     * @return the corresponding MockPointer pointer for given mock allocation.
+     */
+    MockPointer getMockPointer(PointerDescriptor descriptor, Object allocation,
+                               Type type);
 
     /**
      * @return the corresponding HostPointer for given host/category pair.

@@ -23,6 +23,10 @@
 package pascal.taie.analysis.pta.plugin.taint;
 
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.type.Type;
+
+import javax.annotation.Nullable;
+import java.util.Set;
 
 /**
  * Represents a sink in taint analysis.
@@ -30,8 +34,31 @@ import pascal.taie.language.classes.JMethod;
  * @param method   the sink method.
  * @param indexRef the specific reference used to locate the sensitive argument
  *                 at the call site of {@code method}.
+ * @param valueType optional modeling filter: only report call sites whose
+ *                 sink argument has this *static* type as a supertype
+ *                 (e.g. an XSS template-output sink that only accepts
+ *                 String values).
+ * @param appContainerOnly optional modeling filter: only report call sites
+ *                 whose containing method belongs to application code,
+ *                 keeping framework/JDK-internal invocations of the same
+ *                 signature out of the report.
+ * @param taintTypes optional typed-taint-filter accepted set: when non-empty,
+ *                 only taint objects whose description type tag is in this
+ *                 set produce TaintFlows at this sink ({@code null}/empty =
+ *                 no filtering = official behavior; gate switch must be on).
  */
-public record Sink(JMethod method, IndexRef indexRef) {
+public record Sink(JMethod method, IndexRef indexRef,
+                   @Nullable Type valueType, boolean appContainerOnly,
+                   @Nullable Set<String> taintTypes) {
+
+    public Sink(JMethod method, IndexRef indexRef) {
+        this(method, indexRef, null, false, null);
+    }
+
+    public Sink(JMethod method, IndexRef indexRef, Type valueType,
+                boolean appContainerOnly) {
+        this(method, indexRef, valueType, appContainerOnly, null);
+    }
 
     @Override
     public String toString() {

@@ -23,6 +23,9 @@
 package pascal.taie.analysis.pta.plugin.taint;
 
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.type.Type;
+
+import javax.annotation.Nullable;
 
 /**
  * Represents a sink in taint analysis.
@@ -30,8 +33,15 @@ import pascal.taie.language.classes.JMethod;
  * @param method   the sink method.
  * @param indexRef the specific reference used to locate the sensitive argument
  *                 at the call site of {@code method}.
+ * @param valueType optional static-type filter (see {@link Sink}).
+ * @param appContainerOnly optional application-container filter (see {@link Sink}).
  */
-public record PhantomSink(MockJMethod method, IndexRef indexRef) {
+public record PhantomSink(MockJMethod method, IndexRef indexRef,
+                          @Nullable Type valueType, boolean appContainerOnly) {
+
+    public PhantomSink(MockJMethod method, IndexRef indexRef) {
+        this(method, indexRef, null, false);
+    }
 
     @Override
     public String toString() {

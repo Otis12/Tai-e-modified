@@ -258,6 +258,11 @@ public class FieldAccessHandler implements Plugin {
         JMethod callee = edge.getCallee().getMethod();
         Var base = ParameterIndex.getCorrespondingArgument(edge, baseIndex),
                 lhs = callSite.getLValue();
+        // NOTE(2026-09-18): a taint-soundness experiment relaxed this gate
+        // for container-categorized getters; it did not recover the lost
+        // flows (the kill sits deeper, in ContainerAccessHandler's host
+        // routing) and it changes real-object behavior, so the original
+        // gate is kept. See rq1-jeecg10-summary.md appendix.
         if (!ContainerAccessHandler.CutReturnEdge(callSite, callee)) {
             if (base != null && lhs != null && isConcerned(lhs)) {
                 JMethod caller = base.getMethod();

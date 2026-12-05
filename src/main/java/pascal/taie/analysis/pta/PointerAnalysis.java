@@ -28,6 +28,7 @@ import org.apache.logging.log4j.Logger;
 import pascal.taie.World;
 import pascal.taie.analysis.ProgramAnalysis;
 import pascal.taie.analysis.pta.core.cs.element.MapBasedCSManager;
+import pascal.taie.analysis.pta.core.cs.selector.CallsiteScope;
 import pascal.taie.analysis.pta.core.cs.selector.ContextSelector;
 import pascal.taie.analysis.pta.core.cs.selector.ContextSelectorFactory;
 import pascal.taie.analysis.pta.core.heap.AllocationSiteBasedModel;
@@ -74,6 +75,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class PointerAnalysis extends ProgramAnalysis<PointerAnalysisResult> {
@@ -97,7 +99,26 @@ public class PointerAnalysis extends ProgramAnalysis<PointerAnalysisResult> {
         String algorithm = options.getString("algorithm");
 //        String codesummary = "1";
 
-        if (advanced != null) {
+        // 调用点级 selective-2call（粒度四件套①, 2026-11-16，缺省关）：
+        // 选项 = 配置文件路径，表项 (method, callsite-set)。开关不在场 /
+        // 文件缺失 / 零可解析方法 = selector 保持 null = 走下方原有
+        // advanced/plain 路径（官方行为逐字节不变）。与方法级
+        // selective-2call 同置时本选项优先（gf0 臂撤除方法级表、g1 臂
+        // 换调用点级表，两者不同时在场）。
+        String callsiteScopes = options.has("selective-2call-callsites")
+                ? options.getString("selective-2call-callsites") : null;
+        if (callsiteScopes != null && !callsiteScopes.isBlank()) {
+            Map<JMethod, CallsiteScope> table =
+                    loadCallsiteScopeTable(callsiteScopes);
+            if (!table.isEmpty()) {
+                selector = ContextSelectorFactory
+                        .makeCallsiteSelectiveSelector(cs, table);
+                logger.info("Selective 2-call (callsite level): {} scoped "
+                        + "methods from {}", table.size(), callsiteScopes);
+            }
+        }
+
+        if (selector == null && advanced != null) {
             if (advanced.equals("collection")) {
                 selector = ContextSelectorFactory.makeSelectiveSelector(cs,
                         new CollectionMethods(World.get().getClassHierarchy()).get());
@@ -147,7 +168,14 @@ public class PointerAnalysis extends ProgramAnalysis<PointerAnalysisResult> {
         // after setting all other fields of solver.
 
         if ("cutshortcut".equals(algorithm)) {
-            solver = new CutShortcutSolver(options, heapModel, selector, new MapBasedCSManager());
+            CutShortcutSolver cutSolver =
+                    new CutShortcutSolver(options, heapModel, selector, new MapBasedCSManager());
+            String presetPath = options.getString("cutshortcut-methods-file");
+            if (presetPath != null && !presetPath.isBlank()) {
+                cutSolver.presetCutMethods(loadSelectiveMethods(presetPath,
+                        "Cutshortcut preset"));
+            }
+            solver = cutSolver;
         } else if(codesummary.equals("codesummary")) {
             solver = new SummarySolver(options, heapModel, selector, new MapBasedCSManager());
         } else {
@@ -197,11 +225,26 @@ public class PointerAnalysis extends ProgramAnalysis<PointerAnalysisResult> {
             plugin.addPlugin(new TaintAnalysis());
         }
         if ("cutshortcut".equals(algorithm)) {
+            // TEMP-DIAG option: comma list of trio plugins to exclude
+            // (localflow|fieldaccess|containeraccess) — bisecting which
+            // auxiliary mechanism loses taint flows. Not for production.
+            String exclude = options.getString("cutshortcut-exclude");
+            java.util.Set<String> skip = new java.util.HashSet<>();
+            if (exclude != null && !exclude.isBlank()) {
+                for (String item : exclude.split(",")) {
+                    skip.add(item.strip());
+                }
+            }
             MakeDefaultContainerConfig.make();
-            plugin.addPlugin(
-                    new LocalFlowHandler(),
-                    new FieldAccessHandler(),
-                    new ContainerAccessHandler());
+            if (!skip.contains("localflow")) {
+                plugin.addPlugin(new LocalFlowHandler());
+            }
+            if (!skip.contains("fieldaccess")) {
+                plugin.addPlugin(new FieldAccessHandler());
+            }
+            if (!skip.contains("containeraccess")) {
+                plugin.addPlugin(new ContainerAccessHandler());
+            }
         }
         plugin.addPlugin(new ResultProcessor());
         // add plugins specified in options
@@ -235,9 +278,218 @@ public class PointerAnalysis extends ProgramAnalysis<PointerAnalysisResult> {
     }
 
     private static Set<JMethod> loadSelectiveMethods(String configPath) {
+        return loadSelectiveMethods(configPath, "Selective 2-call");
+    }
+
+    /**
+     * Loads the callsite-level selective 2-call table (granularity piece 1,
+     * option {@code selective-2call-callsites}, default off).
+     *
+     * <p>Flat line file, one table entry per line:
+     * <pre>
+     * # whitelist (default): callsites in the set get the 2-call context,
+     * # all other callsites of the method stay CI
+     * &lt;callee sig&gt; = &lt;caller sig&gt;[,&lt;caller sig&gt;...]
+     * # blacklist ('!' prefix): callsites in the set stay CI, all other
+     * # callsites of the method get 2-call
+     * !&lt;callee sig&gt; = &lt;caller sig&gt;[,...]
+     * </pre>
+     * A caller entry may carry a {@code @<line>} suffix to scope the entry
+     * to one call statement (statement-level precision). Caller sets follow
+     * the {@code CallSource#callsites} convention (caller method signatures).
+     * Missing file / zero resolvable methods = empty table = selector stays
+     * the official plain one (byte-identical behavior).
+     */
+    public static Map<JMethod, CallsiteScope> loadCallsiteScopeTable(
+            String configPath) {
+        Map<JMethod, CallsiteScope> table = new java.util.LinkedHashMap<>();
+        if (configPath == null || configPath.isBlank()) {
+            return table;
+        }
         Path path = Path.of(configPath);
         if (!Files.exists(path)) {
-            logger.warn("Selective 2-call config not found: {}", configPath);
+            logger.warn("Callsite selective 2-call config not found: {}",
+                    configPath);
+            return table;
+        }
+        try {
+            List<String> lines = Files.readAllLines(path);
+            ClassHierarchy hierarchy = World.get().getClassHierarchy();
+            int scoped = 0;
+            for (String line : lines) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    continue;
+                }
+                boolean blacklist = trimmed.startsWith("!");
+                if (blacklist) {
+                    trimmed = trimmed.substring(1).trim();
+                }
+                int eq = trimmed.indexOf('=');
+                if (eq <= 0) {
+                    logger.warn("Callsite selective 2-call: malformed line "
+                            + "(expected '<method>[!] = <callsites>'): {}", line);
+                    continue;
+                }
+                String methodSig = trimmed.substring(0, eq).trim();
+                JMethod method = hierarchy.getMethod(methodSig);
+                if (method == null) {
+                    logger.warn("Callsite selective 2-call: method not "
+                            + "found: {}", methodSig);
+                    continue;
+                }
+                Set<String> callsites = new HashSet<>();
+                for (String cs : trimmed.substring(eq + 1).split(",")) {
+                    String entry = cs.trim();
+                    if (!entry.isEmpty()) {
+                        callsites.add(entry);
+                    }
+                }
+                if (callsites.isEmpty()) {
+                    logger.warn("Callsite selective 2-call: empty callsite "
+                            + "set for {}", methodSig);
+                    continue;
+                }
+                table.put(method, new CallsiteScope(callsites, blacklist));
+                scoped++;
+            }
+            logger.info("Selective 2-call (callsite level): loaded {} "
+                    + "scoped methods from {}", scoped, configPath);
+            return table;
+        } catch (IOException e) {
+            logger.error("Failed to read callsite selective 2-call config: "
+                    + "{}", configPath, e);
+            return Map.of();
+        }
+    }
+
+    /**
+     * Loads the {@code ignored-methods-file} option: the same {@code methods:}
+     * YAML list format as the selective 2-call file.
+     *
+     * <p>The solvers call this from {@code initialize()}, <em>before</em>
+     * {@code plugin.onStart()}, so the ignore set is complete before any
+     * plugin adds entry points: {@code Solver.addEntryPoint} refuses entry
+     * semantics for ignored methods, and without the eager load a plugin that
+     * registers the file late (e.g. IgnoreMethodsFilePlugin mounted after the
+     * entry-point plugins) would void the ignore for entry-point bodies.
+     */
+    public static Set<JMethod> loadIgnoredMethodsFile(String configPath) {
+        if (configPath == null || configPath.isBlank()) {
+            return Set.of();
+        }
+        return loadSelectiveMethods(configPath, "Ignored methods");
+    }
+
+    /**
+     * Loads the selective transfer-ignition whitelist file (probe option
+     * {@code transfer-ignition-file}). Called from {@code TransferHandler}'s
+     * constructor, which runs after the {@code World} is built, so signature
+     * resolution against the class hierarchy is safe there.
+     *
+     * <p>Format (flat line style, same quoting convention as the
+     * ignored-methods file; three optional sections):
+     * <pre>
+     * methods:            # ignite everywhere (blanket-style whitelist)
+     *   - "&lt;sig&gt;"
+     * methods-scoped:     # ignite only when the call site's container
+     *   - "&lt;sig&gt;"     # matches one of the containers: entries below
+     * containers:
+     *   - "&lt;container sig&gt;"
+     * </pre>
+     */
+    public static IgnitionWhitelist loadIgnitionWhitelistFile(String configPath) {
+        if (configPath == null || configPath.isBlank()) {
+            return IgnitionWhitelist.BLANKET;
+        }
+        Path path = Path.of(configPath);
+        if (!Files.exists(path)) {
+            logger.warn("Ignition whitelist config not found: {}", configPath);
+            return IgnitionWhitelist.BLANKET;
+        }
+        try {
+            List<String> lines = Files.readAllLines(path);
+            ClassHierarchy hierarchy = World.get().getClassHierarchy();
+            Set<JMethod> global = new HashSet<>();
+            Set<JMethod> scoped = new HashSet<>();
+            Set<JMethod> containers = new HashSet<>();
+            String section = null;
+            for (String line : lines) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("methods-scoped:")) {
+                    section = "scoped";
+                    continue;
+                }
+                if (trimmed.startsWith("methods:")) {
+                    section = "global";
+                    continue;
+                }
+                if (trimmed.startsWith("containers:")) {
+                    section = "containers";
+                    continue;
+                }
+                if (trimmed.startsWith("- ") && section != null) {
+                    String sig = trimmed.substring(2).trim();
+                    if (sig.startsWith("\"") && sig.endsWith("\"")) {
+                        sig = sig.substring(1, sig.length() - 1);
+                    }
+                    JMethod method = hierarchy.getMethod(sig);
+                    if (method == null) {
+                        logger.warn("Ignition whitelist: method not found: {}", sig);
+                        continue;
+                    }
+                    switch (section) {
+                        case "global" -> global.add(method);
+                        case "scoped" -> scoped.add(method);
+                        default -> containers.add(method);
+                    }
+                } else if (!trimmed.isEmpty() && !trimmed.startsWith("#")
+                        && trimmed.endsWith(":")) {
+                    section = null;
+                }
+            }
+            logger.info("Ignition whitelist: loaded {} global + {} scoped "
+                    + "signatures ({} containers) from {}",
+                    global.size(), scoped.size(), containers.size(), configPath);
+            return new IgnitionWhitelist(global, scoped, containers);
+        } catch (IOException e) {
+            logger.error("Failed to read ignition whitelist config: {}", configPath, e);
+            return IgnitionWhitelist.BLANKET;
+        }
+    }
+
+    /**
+     * Selective ignition policy: {@code global} signatures ignite at every
+     * call site; {@code scoped} signatures ignite only at call sites whose
+     * container is listed in {@code containers}. All sets empty = blanket
+     * (fire every registered signature), preserving the behavior face of the
+     * ignition probe jars.
+     */
+    public record IgnitionWhitelist(Set<JMethod> global,
+                                    Set<JMethod> scoped,
+                                    Set<JMethod> containers) {
+
+        public static final IgnitionWhitelist BLANKET =
+                new IgnitionWhitelist(Set.of(), Set.of(), Set.of());
+
+        public boolean isBlanket() {
+            return global.isEmpty() && scoped.isEmpty();
+        }
+
+        public boolean allows(JMethod signature, JMethod container) {
+            if (isBlanket()) {
+                return true;
+            }
+            return global.contains(signature)
+                    || (scoped.contains(signature)
+                            && containers.contains(container));
+        }
+    }
+
+    private static Set<JMethod> loadSelectiveMethods(String configPath, String label) {
+        Path path = Path.of(configPath);
+        if (!Files.exists(path)) {
+            logger.warn("{} config not found: {}", label, configPath);
             return Set.of();
         }
         try {
@@ -266,8 +518,8 @@ public class PointerAnalysis extends ProgramAnalysis<PointerAnalysisResult> {
                     break;
                 }
             }
-            logger.info("Selective 2-call: loaded {} methods from {}",
-                    result.size(), configPath);
+            logger.info("{}: loaded {} methods from {}",
+                    label, result.size(), configPath);
             return result;
         } catch (IOException e) {
             logger.error("Failed to read selective 2-call config: {}", configPath, e);

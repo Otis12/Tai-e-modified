@@ -1,0 +1,9 @@
+sources:
+  - kind: call
+    method: "<TaintCallSites: java.lang.String source()>"
+    index: "result"
+    callsites:
+      - "<TaintCallSites: void callerA()>"
+
+sinks:
+  - { method: "<TaintCallSites: void sink(java.lang.String)>", index: 0 }

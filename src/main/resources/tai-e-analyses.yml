@@ -5,10 +5,17 @@
     algorithm: default # | cutshortcut
     cs: ci # | k-[obj|type|call][-k'h]
     only-app: false # only analyze application code
+    # EndpointParamSourceHandler 的开关。必须登记在这里：detector string 的覆盖
+    # 只对 yml 里已存在的 key 生效，没登记的 key 会被静默丢掉。
+    endpoint-param-source: true
     implicit-entries: true # analyze implicit entries
     springboot-add-entrypoints: true
     springboot-add-param-source: true
     springboot-add-getter-callsource: false
+    # Keep this on. Turning it off merges *all* string constants into a single
+    # object, which makes solving slower (measured: 14.8s against 6.7s on the
+    # same JeecgBoot run) and changes the reported flows. Only the reflection
+    # *plugin* is disabled, below.
     distinguish-string-constants: reflection # (distinguish reflection-relevant
     codesummary: codesummary
     summary-config: null
@@ -26,17 +33,307 @@
     # | <predicate-class-name>
     merge-string-objects: true
     merge-string-builders: true
+    cutshortcut-methods-file: null # when algorithm:cutshortcut, restrict RETURN-edge
+    # cutting to exactly these methods (taint-hub driven) instead of the built-in
+    # container categorization
+    cutshortcut-exclude: null # TEMP-DIAG: "localflow,fieldaccess,containeraccess" subset to bisect
+    ignored-methods-file: null # YAML `methods:` list consumed by
+    # org.fudan.secsys.plugins.IgnoreMethodsFilePlugin: those method bodies are
+    # skipped (solver::addIgnoredMethod). Summary materialization: ignore +
+    # taint-config transfer replaces the SummarySolver on DefaultSolver runs.
+    synthetic-result-file: null # YAML `methods:` list consumed by
+    # org.fudan.secsys.plugins.SyntheticResultPlugin (E1): for each call edge
+    # to a listed method with an array return type, allocate one per-call-site
+    # synthetic result object into the LHS. Keeps `base -> result[*]`
+    # transfers alive after body removal and isolates callers from each other
+    # (replaces the single shared in-body allocation).
+    synthetic-result-typed: null # true = typed-shell synthesis (方案 C,
+    # 2026-11-10 probe): for Object-returning listed methods, resolve the
+    # shell's declared type from the receiver's declared generic
+    # instantiation (field/param GSignature or concrete-superclass chain);
+    # unresolved call sites keep the java.lang.Object shell. Default null
+    # (off) = byte-identical with the official jar.
+    synthetic-result-string: null # true = String-shell synthesis (B-1,
+    # 2026-11-11 probe): for java.lang.String-returning listed methods (the
+    # StringBuilder/StringBuffer toString family), allocate one per-call-site
+    # String shell into the LHS alongside the registered base -> result
+    # transfer, replacing the single shared in-body toString allocation.
+    # Default null (off) = byte-identical with the official jar.
+    cast-synth-clone: null # true = cast-site synthetic-shell cloning (方案 B,
+    # 2026-11-10 probe): when an Object synthetic shell
+    # (SyntheticResultPlugin.SYNTH_DESC) reaches a cast base variable, clone
+    # it with the cast target type into the cast LHS instead of being killed
+    # by the CAST TypeFilter. Synthetic shells only; normal objects untouched.
+    # Default null (off) = byte-identical with the official jar.
+    transfer-callsite-ignition: null # true = transfer call-site ignition
+    # (2026-11-10 probe): when a callee's body is skipped by the solver
+    # (ignored-methods-file 摘体), fire taint-config transfers of that
+    # signature directly at call sites, bypassing the call-edge dependency —
+    # edge level: declared-signature rules on edges to ignored callees
+    # (Map.get rule firing on HashMap.get edges); call-site level: declared
+    # callees both transfer-registered and ignored fire when their container
+    # becomes reachable (HashMap$Node.getValue sites with taint-only
+    # receivers). Default null (off) = byte-identical with the official jar.
+    transfer-ignition-file: null # selective ignition whitelist (2026-11-13
+    # probe): path to a YAML file with `methods:` (ignite everywhere),
+    # `methods-scoped:` + `containers:` (ignite only at call sites inside the
+    # listed container methods) sections, same `- "<sig>"` line format as
+    # ignored-methods-file. When transfer-callsite-ignition is on and this
+    # file loads at least one resolvable signature, ignition fires ONLY
+    # whitelisted signatures (edge + call-site level); every other registered
+    # transfer keeps its pre-ignition firing face. Absent/unreadable/empty =
+    # blanket ignition over all registered signatures (probe-jar face).
+    synthetic-key-fields: null # true = 合成键字段 (org.fudan.secsys.plugins.
+    # ContainerKeyFieldPlugin, 2026-11-10 r5 探针): Map.put(K,V)/Map.get(K)（含
+    # HashMap/LinkedHashMap 子类型多态）的 K 为 String 字面量时，把容器语义
+    # 翻译成字段语义——put("sql",t) → o.key$sql store、get("sql") → load，
+    # 单元 = per-(CSObj, key) MockPointer PFG 节点，桥不依赖被调体内调用边
+    # （摘 HashMap.get 体后 put→get 链不断）。非常量 key / 非 Map 接收者
+    # 零干预。Default null (off) = byte-identical with the official jar.
+    key-aware-transfer: null # true = key-aware taint transfer (2026-11-11
+    # 探针, TransferHandler): taint config 注册的 BASE→RESULT transfer 在
+    # 字面量 key 的 Map.get 调用点改从 per-(对象,key) 单元（synthetic-key-
+    # fields 布线的 MockPointer cell）读取投递，而非从 base 变量整体投递
+    # ——只有同 key put 进的 taint 才到 result，污点层与指针层的 per-key
+    # 分离对齐（容器型 FP 载体②）。站点判定/单元解析单源 KeyFieldCells；
+    # 依赖 synthetic-key-fields（未开时守卫降级回官方投递并 warn）。
+    # Default null (off) = byte-identical with the official jar.
+    synthetic-dto-fields: null # true = DTO 属性键字段 (org.fudan.secsys.
+    # plugins.DtoKeyFieldPlugin, 2026-11-12 探针): 把 Map.put/get 的键字段
+    # 翻译机制扩展到 DTO 属性方法——配置清单（synthetic-dto-classes）接收者
+    # 上的 setter/getter 翻译成字段单元操作：dto.setName(t) →
+    # o.field$name store、dto.getName() → o.field$name load（只读该字段，
+    # 不读整个 DTO）。属性名从方法名机械提取（setTableName → tableName，
+    # javaBeans decapitalize），不需要字面量 key。单元 = per-(CSObj, 属性)
+    # MockPointer（DtoFieldCell 描述符命名空间，与 Map 键单元分离）。同开关
+    # 下 ComplementTransferHandler 对被接管位点跳过对象级宽边（get*
+    # base→result / set* args→base），精确字段语义由单元通道独占承载；
+    # 站点判定单源 KeyFieldCells.dtoInterceptProperty。清单空 = 不拦任何
+    # 站点（插件休眠）。Default null (off) = byte-identical with the
+    # official jar.
+    synthetic-dto-classes: null # 逗号分隔 FQCN 清单，DTO 属性键字段的拦截
+    # 面（synthetic-dto-fields 开时生效；接收者为清单类或其子类均拦，
+    # hierarchy.isSubclass 判定）。空/缺省 = 不拦任何站点 = 插件休眠。
+    synthetic-dto-entry-seed: null # true = entry-param 播种·字段通道
+    # (org.fudan.secsys.plugins.DtoKeyFieldPlugin, 2026-11-14 引擎轮刀一):
+    # getter 站点上接收者为 entry-point mock（synthetic-dto-entry-mocks
+    # 描述符名单）时，把 instanceField(o, f<prop>)（mock plain 字段节点）
+    # 播种进对应 synthetic 单元 cell(o, prop)——字段内容（含污点）经单元
+    # 送达 getter 结果；摘体轮 getter 体被忽略时为唯一字段级桥。
+    # Default null (off) = byte-identical with the official jar.
+    synthetic-dto-entry-var-seed: null # true = entry-param 播种·变量通道
+    # (同插件同轮): getter 站点上接收者为 entry-point mock 时，把 base
+    # 变量指向集播种进 cell(o, prop)——param 源 VAR 注入污点在宽边抑制
+    # 后的唯一 mock 接收者通道（等价按 mock 接收者逐对象重建宽边；普通
+    # 对象接收者仍是纯单元通道）。注意：裸通道不分 TP/FP——fpattrib 面亲
+    # 测 E2 的 18 FP 随 3 TP 一并复活，判别需求用 pair-seed。
+    # Default null (off) = byte-identical with the official jar.
+    synthetic-dto-entry-pair-seed: null # true = entry-param 播种·配对通道
+    # (同插件同轮，刀一的判别承载): 同变量通道但挂配对过滤 Transfer——只
+    # 放行源点 = 接收者 mock 自身入口的污点对象（判别键 = (入口方法, 参数
+    # 下标)：TaintConfigEntryParam 分配点 List.of(method,i) ↔
+    # ParamSourcePoint(sourceMethod, index)）。mock 分配点形状不可判别时
+    # 该边不布。fpattrib 面实测：对 E2 的 3 TP 不足以复活（TP 污点跨到
+    # 下游其它入口的 param mock 上，(源, mock) 配对过严）——判别首选
+    # synthetic-dto-entry-seed-sources。Default null (off) = byte-identical
+    # with the official jar.
+    synthetic-dto-entry-seed-sources: null # 变量播种源点白名单（逗号分隔
+    # 子串，作用于 synthetic-dto-entry-var-seed 通道）：只放行「污点对象
+    # 且源点字符串命中任一子串」——非污点对象一律不随白名单播种边过
+    # （fpattrib 面实测教训：放行非污点对象会让 DTO/mock 对象进 cell →
+    # getter 结果 → 下游 dispatch 新增真实调用边，FP 污点借新增路径绕过
+    # 过滤器复活）。TP 污点与 FP 污点同骑 entry-param mock 接收者变量，
+    # 但源点不同——治疗臂按 TP 关键源点列白名单即「TP 过 / FP 滤」
+    # （fpattrib E2 目标 = 49 流：3 TP 回 / 18 FP 死）。
+    # 缺省 = 空 = 不过滤（裸通道）。
+    # Default null (off) = byte-identical with the official jar.
+    synthetic-dto-entry-mocks: null # 逗号分隔描述符名单，entry-param 播种
+    # 的接收者识别门（缺省 = TaintConfigEntryParam/TaintConfigEntryReceiver/
+    # EntryPointObj/WebEntryParamObj/DtoSourceObj 全集）。
+    synthetic-dto-entry-seed-source-kinds: null # 变量播种源点种类门（逗号
+    # 分离 kind ∈ {param,call,field}，org.fudan.secsys.plugins.DtoKeyFieldPlugin,
+    # 2026-11-14 sa3 泛化轮）：作用于 synthetic-dto-entry-var-seed 通道——
+    # 只放行「污点对象且源点 kind ∈ 清单」——ParamSourcePoint=param（世界
+    # 边界注入）、CallSourcePoint=call、FieldSourcePoint=field。与
+    # synthetic-dto-entry-seed-sources（名字子串白名单）同通道互斥：kinds
+    # 非空时优先生效（sa3 语义 = param 放行 / call 拦；field 同拦 = 与现
+    # 名字白名单面效果一致）。缺省 = 空 = 不过滤 = 名字白名单语义不变。
+    # Default null (off) = byte-identical with the official jar.
+    selective-2call-callsites: null # 调用点级选择性上下文（粒度四件套①,
+    # 2026-11-16 探针）：配置文件路径（flat line，一行一个表项）——
+    # `<callee sig> = <caller sig>[,<caller sig>...]`（白名单：表内方法的
+    # 命中调用点 2-call、其余 CI）或 `!<callee sig> = ...`（黑名单：命中
+    # 调用点 CI、其余 2-call）；caller 条目可带 `@<line>` 后缀收窄到具体
+    # 语句。表项 = (method, callsite-set)，SelectiveSelector 的方法级
+    # 表项加维；表外方法恒 CI。缺省/文件缺失/零可解析方法 = 官方 plain
+    # selector，行为逐字节不变。
+    field-source-nested: null # true = 嵌套字段源 (org.fudan.secsys 系
+    # taint 引擎, SourceHandler, 2026-11-16 粒度四件套②探针)：字段级 param
+    # source 的 `field:` 键支持点路径 + 列表通配（`allFields.*.originName` /
+    # `y.*.summary`）——通配段把字段值替换为元素 mock（类型 = 字段 GSignature
+    # 首类型实参/数组元素类），污点只落嵌套载体字段的读通道（原生
+    # instanceField + DTO 键字段单元），链上中间段落链节点 mock。开关关 =
+    # `field:` 值按单层属性名解析（现行为逐字节不变）。
+    synthetic-dto-put-scoping: null # true = 字段单元写侧 per-caller scoping
+    # (org.fudan.secsys.plugins.DtoKeyFieldPlugin, 2026-11-16 粒度四件套③
+    # 探针)：setter 写侧站点登记接受 per-(类, 字段) 的 caller 白名单/排除集
+    # （synthetic-dto-put-scope-file）——真链调用者可写、喷涂调用者不可写
+    # （写侧一票否决）；getter 读侧不在此开关管辖。开关关 = 写侧全局可写，
+    # 行为逐字节不变。
+    synthetic-dto-put-scope-file: null # 写侧 scoping 配置文件（flat line）：
+    # 每个 scope 条目 = `scope: <类 FQCN>.<属性名>` + `callers:`（白名单）
+    # / `exclude-callers:`（黑名单，优先）段，`- "<caller sig>"` 逐行收
+    # 集。缺省/文件缺失/零条目 = 无限制（开关休眠）。类匹配 = 接收者静态
+    # 类等于条目类或为其子类（hierarchy.isSubclass）。
+    transfer-stmt-scope: null # true = scoped transfer 语句级作用域
+    # (org.fudan.secsys 系 taint 引擎, TransferHandler/TaintTransfer,
+    # 2026-11-16 粒度四件套④探针)：taint config transfer 条目的
+    # `callsite-stmts:` / `exclude-callsite-stmts:` 键（"caller sig@line"
+    # 或裸 caller 签名）在容器级判定之后按语句求值——作用域键从
+    # (method, caller-container) 加维到 (method, stmt/callsite)。开关关 =
+    # 两组语句级键整体惰性（解析在场、求值跳过 = de-st 面逐字节同，即使
+    # 配置带键）。
+    per-endpoint-mock: null # true = 入口 mock 对象显式 per-(endpoint, DTO)
+    # 分发键控 (org.fudan.secsys.plugins.TaintConfigEntryPointHandler,
+    # 2026-11-11 探针): 前提核查实证官方分配点本就按 (endpoint method,
+    # param index) 区分（receiver alloc=method；参数 alloc=List.of(method,i)；
+    # MockObj.equals 键 = desc/alloc/type）——源码与官方 jar 字节码均无
+    # mockByType 型「一个 DTO 类型全 endpoint 共享」缓存。开关 ON 时参数
+    # mock 改经 mockByEndpointAndType 分发表归组（键 = (entryPoint,
+    # dtoType)，同型参数 occurrence 逐项 append、Obj 结构相等去重），
+    # 分配点与对象身份和官方逐位一致；receiver mock 保持官方路径。
+    # Default null (off) = byte-identical with the official jar.
+    taint-aware-split: null # true = 污点感知分裂 (org.fudan.secsys.plugins.
+    # TaintAwareSplitPlugin + pascal.taie...plugin.taint.TaintSplitGate,
+    # 2026-11-11 探针): merge-string-objects/builders 把全程序字符串（构建器）
+    # 合并为 MergedObj，var 同时持有 TaintObj 与 MergedObj 时污点借共享
+    # per-object 节点（instanceField/arrayIndex of MergedObj）涂抹干净路径
+    # （dataease PATH-EXPORT/PATH-FONT 簇）。开关开时两道闸生效：①
+    # DefaultSolver.addPFGEdge 对目标为 MergedObj 键控节点的边入侧过滤
+    # TaintObj（干净对象照常流动）；② SourceHandler 的 field/array 源不再
+    # 把 taint 直写进 MergedObj 键控节点；同时插件对每个 (var, source) 创建
+    # "taint-shadow-of-merged" 影子对象挂到接收污点的 var 上（per-variable
+    # 分裂粒度，只加不减）。Default null (off) = byte-identical with the
+    # official jar.
+    typed-taint-filter: null # true = 污点类型过滤 (pascal.taie...plugin.taint.
+    # TypedTaintFilter, 2026-11-12 探针): provenance 链过滤的静态零跳简化——
+    # taint config 的 source 条目声明 taint-type 后，TaintObj description 带
+    # 类型前缀（"TaintObj[SQL]"，标签随对象身份经 transfer/SB 链传播）；
+    # sink 条目声明 taint-type（可逗号分隔多个接受类型）后，SinkHandler 只
+    # 放行标签在接受集内的污点（严格语义：无标签污点不通过 typed sink）。
+    # 开关关时对象身份与流集逐字节同官方（即使配置带 taint-type）。
+    # Default null (off) = byte-identical with the official jar.
+    provenance-tracking: null # true = 污点 provenance 链 (pascal.taie...plugin
+    # .taint.ProvenanceTaintObj + ProvenancePlugin, 2026-11-12 探针): 给每个
+    # TaintObj 附加"流经方法签名链"——对象到达方法 M 的变量点时把
+    # FQCN.methodName 单调追加进该对象链（只增不删；对象级归因走
+    # onNewPointsToSet，onNewCallEdge 无对象信息故仅由变量到达点承载）。
+    # 非污点对象零干预；传播面/PFG 零改动。Default null (off) =
+    # byte-identical with the official jar.
+    provenance-sink-filter: null # true = sink 端链过滤 (pascal.taie...plugin
+    # .taint.SinkFilterPlugin, 2026-11-12 探针; 依赖 provenance-tracking):
+    # TaintAnalysis 流收集点对每条 (taint, sink) 检查污点链是否含 sink
+    # 相关方法签名——判定依据 = provenance-rules 规则（方法名域语义，
+    # 非 GT 配对）；链不含即抑制该流（过滤只在 sink 端，单调性红线）。
+    # 无规则命中的 sink fail-safe 全通过。Default null (off) =
+    # byte-identical with the official jar.
+    provenance-rules: null # path (of file) to provenance rules yml
+    # （provenance-sink-filter 开时必填；rules: [{id, sink, require-any}]）
+    provenance-stats: null # path for provenance chain/filter stats json
+    # （ProvenanceStats 在报告时落盘：链长分布/最大链长/per-source 链/
+    # 抑制-放行账；路径缺省 = 只打日志不落盘）
+    spring-lifecycle-invoke: null # true = bean 生命周期回调建模
+    # (pascal.taie...plugin.spring.di.DiAnalysis, 2026-11-15 探针): bean 对象
+    # 装配注入字段后在 receiver=bean 对象上调用其 @PostConstruct 方法
+    # （jakarta/javax 注解名都认；bean 类及全部超类的带注解方法都调——
+    # 运行时语义：超类方法被继承调用，注解可只锚基类）。注册型 init 体
+    # （如 ChartHandlerManager.put）依赖 bean 携带注入字段 + 该调用边才
+    # 可解析——容器 map 前提由此成立。Default null (off) = 零漂移
+    # （改动全部在开关门后）。
+    synthetic-registry-cells: null # 逗号分隔 "类#字段" 静态注册表清单
+    # (org.fudan.secsys.plugins.RegistryCellsPlugin, 2026-11-15 探针): 对清单
+    # 指名的容器字段（如 io.dataease.chart.charts.ChartHandlerManager#
+    # CHART_HANDLER_MAP）在 put/get 调用点加键不敏感值集通道——REG.put(k,v)
+    # → v 的 pts 流入 cell(容器对象)、r = REG.get(k) → cell(容器对象) 流入
+    # r；键是常量/变量/拼接均拦（无键过滤），一个容器对象一个单元
+    # （MockPointer，RegistryCell 描述符命名空间，与 KeyFieldCell/
+    # DtoFieldCell 分离）。站点判定承袭 ContainerKeyFieldPlugin 骨架
+    # （Map 子类型接收者 + put/get 签名形状）+ 容器字段门（base 变量静态
+    # 来源 = LoadField/Copy 链解析到清单字段）。only-app:true 下
+    # CHM.put/get 为 ignored JDK 方法、参数/返回 PFG 边跳过的内容通道
+    # 断链由此补。清单空/缺省 = 插件休眠。Default null (off) = 零漂移
+    # （改动全部在开关门后）。与 spring-lifecycle-invoke 互相独立。
+    spring-getbean-model: null # true = ApplicationContext.getBean 内容建模
+    # (org.fudan.secsys.plugins.ProviderCellPlugin, 2026-11-15 探针): 应用
+    # 方法内 getBean(...) 调用点（MethodRef 名恰为 getBean、arg0 为 String
+    # 字面量或 Class 字面量）按 bean 名/类型匹配 DiAnalysis 已构建的 bean
+    # DiObject（allocation = BeanDefinition 的 MockObj），把 bean 对象经
+    # 插件持有指针投递到 getBean 结果变量（FlowKind.OTHER）——
+    # SpringContextUtil.getApplicationContext() 背后 applicationContext
+    # 静态字段模型内零写者、getBean 无接收者 pts 的断链由此补。查表基于
+    # CSManager.getObjects() 扫描（onStart，晚于 DiAnalysis.onStart；miss
+    # 一次重扫兜底），不重建收集器。Default null (off) = 零漂移
+    # （改动全部在开关门后）。
+    container-wide-edges: null # 逗号名单 add/iterator/next
+    # (org.fudan.secsys.plugins.ComplementTransferHandler, 2026-11-15 探针):
+    # 局部容器内容通道名族扩展——add* 前缀 → args→base 写携带（set* 同型，
+    # 元素 pts 流入容器对象变量）、iterator/next（名恰等）→ base→result 读
+    # 携带（get* 同型：容器/迭代器变量 pts 流入结果）。名单命中才生效
+    # （如 "add,iterator,next"）；缺省 null/空 = 关 = 官方行为逐字节同。
+    # 诊断④：c2b 形态下 List.add(dto) 元素 TaintObj 进不了累积器（add 为
+    # JDK ignored、不匹配 get*/set* 名族）——ASSIST 3 锚死的唯一缺口族。
+    # 新分支 var 过 DefaultSolver.isConcerned 门（原始型结果不布边）。
+    synthetic-nested-cells: null # true = 局部容器 per-object 值集单元
+    # (org.fudan.secsys.plugins.NestedCellsPlugin, 2026-11-15 探针): 应用
+    # 方法内静态类型 Collection/Map 子类的局部容器对象布键/下标不敏感值
+    # 集单元（RegistryCellsPlugin 同型骨架泛化到局部容器）——x.add(e)/
+    # x.addAll(es)/x.put(k,v) ⟹ 值实参 pts → cell(x 对象)；r = x.get(i) ⟹
+    # cell(x 对象) → r；it = x.iterator() ⟹ cell(x) → it；it.next() ⟹
+    # it → result 直连（Iterator 静态类型门）。容器变量本身不携带元素
+    # pts——与全局 add 宽边（container-wide-edges）的本质精度差；内容只
+    # 在同一容器对象的显式内容读点交出。诊断④选项 A（名族宽边）在 p2
+    # 闸门实测 FP 336（add 单飞 308）≫ c2b 形态 29 超预算后的选项 B。
+    # Default null (off) = 零漂移（改动全部在开关门后）。
+    synthetic-fine-cells: null # true/家族名单 = 细粒度容器单元 (org.fudan.
+    # secsys.plugins.FineCellsPlugin, 2026-11-17 探针; NestedCells v2 键敏感
+    # 版): ①per-(容器实例, 键) 单元 cell(receiverObj, keyAbs)——键抽象:
+    # String 字面量 → 精确串; 非常量键 → 键变量指向集 per-allocation-site
+    # 代表元; List/迭代器族 = 单令牌; 不同键 → 不同 cell（跨键并集读出 =
+    # n1 满矩阵 179 FP hub 机制的消灭）。②堆实例分离: cell 按 CSObj 分
+    # （堆上下文开自动分; 不开时 synthetic-fine-cells-callsite-dim 加站点
+    # 容器方法复合维度）。③put→get 直连边 = 载体: 同一 (obj, keyAbs) 上
+    # put(v)@s1 与 get()@s2 直接 PFG 边 v→result（键不匹配零边）; cell
+    # 只作身份/计数设备不承载边（无 cell 级上下文坍缩）。④稀疏污点追踪:
+    # 只对值实参 pts 含 TaintObj 的 put 武装单元/布边（干净容器零开销
+    # 零边）。⑤API: Map.put/get + List.add/get + iterator/next;
+    # contains/entrySet 第二优先级未实现。家族名单同 NestedCells 语义
+    # （put,get,add,it,next 子集或 true=全开）。接收者门缺省 = 局部应用
+    # 容器（NestedCells 同面），synthetic-fine-cells-receivers:any 放开。
+    # Default null (off) = byte-identical with the official jar.
+    synthetic-fine-cells-callsite-dim: null # true = cell 身份加站点容器
+    # 方法复合维度（堆上下文关闭时的 ② 回退分维，CutShortcut 式插件层
+    # 分维——不做全局堆改造）。缺省 null/false = 关。
+    synthetic-fine-cells-receivers: null # 接收者对象门: local（缺省,
+    # 局部应用容器 = NestedCells 同面）| any（全部容器对象——f2 替换
+    # 泵通道臂用）。缺省 null = local。
+    enum-registry-accessors: null # 逗号分隔 "类#方法名" 枚举分发访问器清单
+    # (org.fudan.secsys.plugins.EnumRegistryPlugin, 2026-11-23 探针): 对清单
+    # 指名的静态访问器（枚举域分发 get/lookup 族与 values 族）在应用方法
+    # 调用点做常量指向接引——访问器返回 = 枚举类 → 该枚举全部常量静态字段
+    # 的 StaticField PFG 节点 → 调用点结果 CSVar；返回 = [L枚举;（values 族）
+    # → $VALUES 静态字段节点 → 结果（真实 values 数组）。常量对象本就活在
+    # 堆上（<clinit> 是 app 代码被分析；排除批杀的是 $VALUES.clone() 中继
+    # 非常量创建），插件零合成纯接引（addPFGEdge，FlowKind.OTHER，幂等，
+    # 单调）。solr GT7 分发域 CollectionParams$CollectionAction 的 get(String)
+    # （CollectionParams.java:142-144）背后的 actions map = Stream.of(values())
+    # .collect(toMap()) 计算型注册表（:155-158），v1 synthetic-registry-cells
+    # 的静态直填 put 判定在此永假、e1 排除批又摘了管线中继（Object.clone/
+    # Arrays.stream/HashMap.put）→ map 恒空 → 分发腿死（so-opt-ladder
+    # §12.3/§15.2 亲证）——本插件绕开整条 collect 管线直接接引。枚举域
+    # 封闭性 = 接引不引入假对象（枚举静态方法返回自身只能返回域常量）。
+    # 清单空/"false" = 插件休眠。Default null (off) = 零漂移（改动全部在
+    # 开关门后）。挂载走 analysis_options.plugins 现成逃逸口。
     merge-exception-objects: true
-    summary-container-map: true
-    summary-container-list: true
-    summary-container-collection: true
-    summary-container-iterator: true
-    summary-app-accessor: true
-    summary-jdk-transfer: true
-    summary-jdk-utility: true
-    summary-jdk-catalog: true
-    summary-jdk-catalog-include-substrings: []
-    summary-jdk-catalog-exclude-substrings: []
     summary-transfer-pfg-edges: false
     summary-non-query-reapply: true
     handle-invokedynamic: false
@@ -59,7 +356,12 @@
     pta-boundary-selected: null # selected-boundary class profile used for boundary delta
     pta-boundary-full-summary: null # full-summary-only class profile used for boundary delta
     expected-file: null # path of expected file for comparing results
-    reflection-inference: string-constant # | solar | null
+    # Reflection modelling is off: this project does not model reflection, and
+    # `string-constant` turned ReflectiveAnalysis into the single hottest phase
+    # of a whole-program CI run (thread dumps showed the main thread inside
+    # StringBasedModel.classGetMethod for minutes at a time, enumerating
+    # candidate methods for every distinguished string constant).
+    reflection-inference: null # | string-constant | solar
     reflection-log: null # path to reflection log, required when reflection option is log
     taint-config: null # path (of dir/file) to config file of taint analysis,
     taint-config-providers: [ ] # class names of taint config provider classes
@@ -196,4 +498,3 @@
 - description: find the method that may drop or ignore exceptions
   analysisClass: pascal.taie.analysis.bugfinder.DroppedException
   id: dropped-exception
-

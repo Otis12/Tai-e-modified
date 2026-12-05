@@ -240,6 +240,24 @@ public interface Solver {
     void addIgnoredMethod(JMethod method);
 
     /**
+     * Queries whether the solver skips the body of the given method
+     * (registered via {@link #addIgnoredMethod(JMethod)}, the
+     * {@code only-app} clause, or solver-specific summary mechanisms).
+     * <p>
+     * Plugins use this to keep call-site-level semantics alive for
+     * body-skipped callees, e.g., firing taint-config transfers directly
+     * at call sites whose dispatch target has no analyzed body.
+     * Always returns {@code false} before {@link #solve()} initializes
+     * the solver.
+     *
+     * @param method the method to query.
+     * @return {@code true} if the method body is skipped by this solver.
+     */
+    default boolean isMethodIgnored(JMethod method) {
+        return false;
+    }
+
+    /**
      * Analyzes the static initializer (i.e., &lt;clinit&gt;) of given class.
      *
      * @param cls the class to be initialized.

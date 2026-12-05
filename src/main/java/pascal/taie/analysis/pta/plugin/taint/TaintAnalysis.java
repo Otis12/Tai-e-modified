@@ -90,6 +90,17 @@ public class TaintAnalysis extends CompositePlugin {
 
     private static final String TAINT_FLOW_GRAPH_FILE = "taint-flow-graph.dot";
 
+    /**
+     * provenance-tracking 开关键（污点 provenance 链探针, 2026-11-12；
+     * 登记于 tai-e-analyses.yml，缺省 null = 关 = 官方行为面）。
+     */
+    public static final String TRACKING_OPTION = "provenance-tracking";
+
+    /**
+     * provenance-sink-filter 开关键（sink 端链过滤；缺省 null = 关）。
+     */
+    public static final String FILTER_OPTION = "provenance-sink-filter";
+
     private Solver solver;
 
     private boolean isInteractive;
@@ -156,11 +167,25 @@ public class TaintAnalysis extends CompositePlugin {
             }
         }
         logger.info(config);
+        // 污点 provenance 链探针（2026-11-12，ours-only；开关缺省 null = 关
+        // = 官方行为逐字节同一）：开 tracking 时 TaintManager 以
+        // ProvenanceTaintObj 分配污点、ProvenancePlugin 在对象到达新方法的
+        // 变量点时把方法签名单调追加进链（只增不删）；开 sink-filter 时
+        // SinkHandler 在流收集点按 provenance-rules 域语义规则抑制无关流
+        // （过滤只发生在 sink 端——单调性红线）。统计（链长分布/抑制数）
+        // 经 provenance-stats 路径在报告时落盘（ProvenanceStats）。
+        boolean provenanceTracking = ProvenanceStats.flagOn(
+                options, TRACKING_OPTION);
         context = new HandlerContext(solver, new TaintManager(
-                solver.getHeapModel()), config);
+                solver.getHeapModel(), provenanceTracking), config);
         addPlugin(new SourceHandler(context),
                 new TransferHandler(context),
                 new SanitizerHandler(context));
+        if (provenanceTracking) {
+            // addPlugin 顺序刻意最后：链记录要在 Source/Transfer/Sanitizer
+            // 注入污点之后看到同一批对象（CompositePlugin 同回调按加入序分发）。
+            addPlugin(new ProvenancePlugin());
+        }
         // trigger the creation of taint objects
         CallGraph<CSCallSite, CSMethod> cg = solver.getCallGraph();
         if (cg != null) {
@@ -246,10 +271,15 @@ public class TaintAnalysis extends CompositePlugin {
             return;
         }
         isReported = true;
-        Set<TaintFlow> taintFlows = new SinkHandler(context).collectTaintFlows();
+        SinkHandler sinkHandler = new SinkHandler(context);
+        Set<TaintFlow> taintFlows = sinkHandler.collectTaintFlows();
         logger.info("Detected {} taint flow(s):", taintFlows.size());
         taintFlows.forEach(logger::info);
         solver.getResult().storeResult(getClass().getName(), taintFlows);
+        // 链统计 + 过滤抑制账（provenance-stats 路径存在时落盘；缺省零动作）。
+        // 复用 sinkHandler 的同一过滤器实例——抑制/放行计数在 collect 期间累积。
+        ProvenanceStats.maybeDump(solver.getOptions(), context.manager(),
+                sinkHandler.getProvenanceSinkFilter());
         // TFGDumper disabled for performance - uncomment to enable
         // TaintManager manager = context.manager();
         // Timer.runAndCount(() -> new TFGDumper().dump(

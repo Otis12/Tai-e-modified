@@ -33,7 +33,16 @@ public record IndexRef(Kind kind, int index, @Nullable JField field)
     public static final String ARRAY_SUFFIX = "[*]";
 
     public enum Kind {
-        VAR, ARRAY, FIELD
+        VAR, ARRAY, FIELD,
+        /**
+         * Content-level access on a container object (e.g., "base[*]" where the
+         * receiver is a Collection/Map, not an array). Interpreted as: taint of
+         * any object stored in the container's pseudo element node (the same
+         * per-object array-index node the SummarySolver era used) flows through
+         * the transfer. Mechanically routed through the same PFG nodes as
+         * {@link Kind#ARRAY}, but the config parser accepts reference types.
+         */
+        ELEMENT
     }
 
     @Override
@@ -47,7 +56,7 @@ public record IndexRef(Kind kind, int index, @Nullable JField field)
         String base = InvokeUtils.toString(index);
         return switch (kind) {
             case VAR -> base;
-            case ARRAY -> base + ARRAY_SUFFIX;
+            case ARRAY, ELEMENT -> base + ARRAY_SUFFIX;
             case FIELD -> base + "." + field.getName();
         };
     }

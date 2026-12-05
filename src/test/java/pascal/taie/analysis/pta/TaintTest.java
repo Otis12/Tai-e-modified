@@ -80,6 +80,12 @@ public class TaintTest {
             TAINT_CONFIG_PREFIX + "taint-config-call-source.yml"})
     @MultiStringsSource({"CallSiteMode",
             TAINT_CONFIG_PREFIX + "taint-config-call-site-model.yml"})
+    @MultiStringsSource({"TaintCallSites",
+            TAINT_CONFIG_PREFIX + "taint-config-callsites.yml"})
+    @MultiStringsSource({"TaintCallSitesDefault",
+            TAINT_CONFIG_PREFIX + "taint-config-callsites-default.yml"})
+    @MultiStringsSource({"TaintCallSitesCSM",
+            TAINT_CONFIG_PREFIX + "taint-config-callsites-csm.yml"})
     void test(String mainClass, String... opts) {
         testInNonInteractiveMode(mainClass, opts);
         testInInteractiveMode(mainClass, opts);

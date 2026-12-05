@@ -28,6 +28,7 @@ import pascal.taie.analysis.pta.core.cs.element.ArrayIndex;
 import pascal.taie.analysis.pta.core.cs.element.CSVar;
 import pascal.taie.analysis.pta.core.cs.element.HostPointer;
 import pascal.taie.analysis.pta.core.cs.element.InstanceField;
+import pascal.taie.analysis.pta.core.cs.element.MockPointer;
 import pascal.taie.analysis.pta.core.cs.element.Pointer;
 import pascal.taie.analysis.pta.core.cs.element.StaticField;
 import pascal.taie.analysis.pta.core.solver.PointerFlowEdge;
@@ -102,7 +103,10 @@ public class ObjectFlowGraph extends NodeManager
     }
 
     private static boolean isRepresentablePointer(Pointer pointer) {
-        return !(pointer instanceof HostPointer);
+        // HostPointer and MockPointer are analysis-internal PFG placeholders
+        // and are not exposed as OFG nodes.
+        return !(pointer instanceof HostPointer)
+                && !(pointer instanceof MockPointer);
     }
 
     /**

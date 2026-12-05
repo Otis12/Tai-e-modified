@@ -209,6 +209,25 @@ public abstract class AbstractHeapModel implements HeapModel {
     }
 
     /**
+     * Registers an externally constructed {@link MockObj} subclass (taint
+     * provenance probe, 2026-11-12): the prototype is deduplicated by its
+     * equals/hashCode (descriptor + allocation + type, with class identity)
+     * and indexed exactly like {@link #getMockObj(Descriptor, Object, Type,
+     * JMethod, boolean)} — index assignment is what lets the object enter
+     * points-to sets (IndexMap-keyed CSObj tables). Off-path callers keep
+     * using the classic overload; this method only runs when the probe
+     * switch is on.
+     *
+     * @param prototype a fully constructed {@link MockObj} subclass instance
+     * @return the canonical (deduplicated, indexed) instance
+     */
+    public <T extends MockObj> T getMockObj(T prototype) {
+        @SuppressWarnings("unchecked")
+        T obj = (T) mockObjs.computeIfAbsent(prototype, this::add);
+        return obj;
+    }
+
+    /**
      * Adds an obj to this model. This method also sets index for given obj.
      * Each obj should be passed to this method only once.
      */

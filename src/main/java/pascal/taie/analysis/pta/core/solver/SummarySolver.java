@@ -31,6 +31,7 @@ import pascal.taie.analysis.graph.callgraph.CallGraphs;
 import pascal.taie.analysis.graph.callgraph.CallKind;
 import pascal.taie.analysis.graph.callgraph.Edge;
 import pascal.taie.analysis.graph.flowgraph.FlowKind;
+import pascal.taie.analysis.pta.PointerAnalysis;
 import pascal.taie.analysis.pta.PointerAnalysisResult;
 import pascal.taie.analysis.pta.PointerAnalysisResultImpl;
 import pascal.taie.analysis.pta.core.cs.CSCallGraph;
@@ -49,7 +50,6 @@ import pascal.taie.analysis.pta.core.heap.Descriptor;
 import pascal.taie.analysis.pta.core.heap.HeapModel;
 import pascal.taie.analysis.pta.core.heap.MockObj;
 import pascal.taie.analysis.pta.core.heap.Obj;
-import pascal.taie.analysis.pta.core.solver.profile.PtaHeavyMethodProfiler;
 import pascal.taie.analysis.pta.core.solver.profile.PtaPollutionProfiler;
 import pascal.taie.analysis.pta.core.solver.profile.PtaSummaryFrontierProfiler;
 import pascal.taie.analysis.pta.core.solver.summary.JdkBoundaryClassifier;
@@ -112,12 +112,6 @@ public class SummarySolver implements Solver {
 
     public static final String SUMMARY_APPLIED_COUNT_KEY =
             SummarySolver.class.getName() + ".summaryAppliedCount";
-
-    public static final String JDK_SUMMARY_CATALOG_STATS_KEY =
-            SummarySolver.class.getName() + ".jdkSummaryCatalogStats";
-
-    public static final String JDK_SUMMARY_CATALOG_METHOD_SIGNATURES_KEY =
-            SummarySolver.class.getName() + ".jdkSummaryCatalogMethodSignatures";
 
     public static final String PTA_PROFILING_ARTIFACTS_KEY =
             SummarySolver.class.getName() + ".ptaProfilingArtifacts";
@@ -263,8 +257,6 @@ public class SummarySolver implements Solver {
 
     private PtaSummaryFrontierProfiler summaryFrontierProfiler;
 
-    private PtaHeavyMethodProfiler heavyMethodProfiler;
-
     @SuppressWarnings("unchecked")
     public SummarySolver(AnalysisOptions options, HeapModel heapModel,
                          ContextSelector contextSelector, CSManager csManager) {
@@ -370,6 +362,13 @@ public class SummarySolver implements Solver {
         reachableMethods = Sets.newSet();
         initializedClasses = Sets.newSet();
         ignoredMethods = Sets.newSet();
+        // Same contract as DefaultSolver: the ignore list from
+        // ignored-methods-file is in place before any plugin onStart, so the
+        // addEntryPoint guard sees it regardless of plugin order. Runs
+        // without the option load nothing.
+        ignoredMethods.addAll(
+                PointerAnalysis.loadIgnoredMethodsFile(
+                        options.getString("ignored-methods-file")));
         ignoredMethodReasons = Maps.newMap();
         stmtProcessor = new StmtProcessor();
         //code summary: 初始化摘要管理器
@@ -377,10 +376,9 @@ public class SummarySolver implements Solver {
         pollutionProfiler = new PtaPollutionProfiler(options, jdkBoundaryClassifier);
         summaryFrontierProfiler =
                 new PtaSummaryFrontierProfiler(options, jdkBoundaryClassifier);
-        heavyMethodProfiler =
-                new PtaHeavyMethodProfiler(options, jdkBoundaryClassifier);
-        //code summary: 加载硬编码的测试摘要规则（包括 getter/setter 和 JDK 容器方法）
-        summaryManager.initHardcodedSummaries();
+        // Summary rules come only from the explicit summary-config; the built-in
+        // automatic summaries (app getter/setter, JDK utility/container/catalog,
+        // query builders) are gone.
         loadYamlSummaryConfig();
         // code summary: 将所有有摘要的方法注册为 ignored
         // 效果：processCallEdge 中 isIgnored(method) 返回 true 时：
@@ -528,7 +526,6 @@ public class SummarySolver implements Solver {
         if (!diff.isEmpty()) {
             pollutionProfiler.recordPropagate(pointer, diff);
             summaryFrontierProfiler.recordPropagate(pointer, diff);
-            heavyMethodProfiler.recordPropagate(pointer, diff);
             TaintProvenanceDebug.logPropagate("SummarySolver", pointer, diff);
             pointerFlowGraph.getOutEdgesOf(pointer).forEach(edge -> {
                 Pointer target = edge.target();
@@ -557,7 +554,7 @@ public class SummarySolver implements Solver {
             Var fromVar = store.getRValue();
             if (propTypes.isAllowed(fromVar)) {
                 CSVar from = csManager.getCSVar(context, fromVar);
-                //javaparser debug: resolveNullable 避免解析失败
+                // 防御性解析：符号可能无法解析
                 JField field = store.getFieldRef().resolveNullable();
                 if (field == null) continue;
                 pts.forEach(baseObj -> {
@@ -584,7 +581,7 @@ public class SummarySolver implements Solver {
             Var toVar = load.getLValue();
             if (propTypes.isAllowed(toVar)) {
                 CSVar to = csManager.getCSVar(context, toVar);
-                //javaparser debug: resolveNullable 避免解析失败
+                // 防御性解析：符号可能无法解析
                 JField field = load.getFieldRef().resolveNullable();
                 if (field == null) continue;
                 pts.forEach(baseObj -> {
@@ -790,7 +787,6 @@ public class SummarySolver implements Solver {
                     argumentPointsToTotal(callerCtx, callSite),
                     callSite != null && callSite.getResult() != null);
             summaryFrontierProfiler.recordCallEdge(edge);
-            heavyMethodProfiler.recordCallEdge(edge);
             if (edge.getKind() != CallKind.OTHER
                     && callSite != null
                     && callSite.isStatic()
@@ -939,6 +935,23 @@ public class SummarySolver implements Solver {
         return false;
     }
 
+    @Override
+    public boolean isMethodIgnored(JMethod method) {
+        if (method == null) {
+            return false;
+        }
+        if (ignoredMethods.contains(method)) {
+            return true;
+        }
+        if (onlyApp && !method.isApplication()) {
+            return true;
+        }
+        if (jdkSummaryOnly && jdkBoundaryClassifier.isJdkPlatformMethod(method)) {
+            return true;
+        }
+        return summaryFrontierOnlyMethods.contains(method.getSignature());
+    }
+
     private IgnoredReason getIgnoredReason(JMethod method) {
         if (ignoredMethods.contains(method)) {
             return IgnoredReason.EXPLICIT_SUMMARY;
@@ -1079,8 +1092,6 @@ public class SummarySolver implements Solver {
                 pollutionProfiler.recordAllocation(csMethod.getMethod(), obj);
                 summaryFrontierProfiler.recordAllocation(
                         csMethod.getMethod(), obj);
-                heavyMethodProfiler.recordAllocation(
-                        csMethod.getMethod(), obj);
                 Context heapContext = contextSelector.selectHeapContext(csMethod, obj);
                 addVarPointsTo(context, stmt.getLValue(), heapContext, obj);
                 if (rvalue instanceof NewMultiArray) {
@@ -1192,7 +1203,7 @@ public class SummarySolver implements Solver {
             @Override
             public Void visit(LoadField stmt) {
                 if (stmt.isStatic() && propTypes.isAllowed(stmt.getRValue())) {
-                    //javaparser debug: resolveNullable 避免解析失败
+                    // 防御性解析：符号可能无法解析
                     JField field = stmt.getFieldRef().resolveNullable();
                     if (field == null) return null;
                     StaticField sfield = csManager.getStaticField(field);
@@ -1208,7 +1219,7 @@ public class SummarySolver implements Solver {
             @Override
             public Void visit(StoreField stmt) {
                 if (stmt.isStatic() && propTypes.isAllowed(stmt.getRValue())) {
-                    //javaparser debug: resolveNullable 避免解析失败
+                    // 防御性解析：符号可能无法解析
                     JField field = stmt.getFieldRef().resolveNullable();
                     if (field == null) return null;
                     StaticField sfield = csManager.getStaticField(field);
@@ -1276,7 +1287,6 @@ public class SummarySolver implements Solver {
         if (edge != null && edge.addTransfer(transfer)) {
             pollutionProfiler.recordPFGEdge(edge);
             summaryFrontierProfiler.recordPFGEdge(edge);
-            heavyMethodProfiler.recordPFGEdge(edge);
             PointsToSet sourceSet = getPointsToSetOf(edge.source());
             PointsToSet targetSet = transfer.apply(edge, sourceSet);
             TaintProvenanceDebug.logEdge("SummarySolver", edge, sourceSet, targetSet);
@@ -1288,8 +1298,17 @@ public class SummarySolver implements Solver {
 
     @Override
     public void addEntryPoint(EntryPoint entryPoint) {
-        Context entryCtx = contextSelector.getEmptyContext();
         JMethod entryMethod = entryPoint.method();
+        if (ignoredMethods.contains(entryMethod)) {
+            // Same contract as DefaultSolver: an explicitly ignored method
+            // keeps its immunity even when declared an entry point -- no
+            // entry mark, no synthetic objects, no body analysis. Only the
+            // explicit ignore list participates (never the only-app clause),
+            // so runs without an ignore configuration are unaffected.
+            logger.info("Skipped entry point of ignored method: {}", entryMethod);
+            return;
+        }
+        Context entryCtx = contextSelector.getEmptyContext();
         CSMethod csEntryMethod = csManager.getCSMethod(entryCtx, entryMethod);
         callGraph.addEntryMethod(csEntryMethod);
         addCSMethod(csEntryMethod);
@@ -1339,13 +1358,10 @@ public class SummarySolver implements Solver {
                         ignoredMethodReasons.get(method).name());
                 summaryFrontierProfiler.recordReachableMethod(method, false,
                         ignoredMethodReasons.get(method).name());
-                heavyMethodProfiler.recordReachableMethod(method, false,
-                        ignoredMethodReasons.get(method).name());
                 return;
             }
             pollutionProfiler.recordReachableMethod(method, true, null);
             summaryFrontierProfiler.recordReachableMethod(method, true, null);
-            heavyMethodProfiler.recordReachableMethod(method, true, null);
             processNewMethod(method);
             addStmts(csMethod, method.getIR().getStmts());
             plugin.onNewCSMethod(csMethod);
@@ -1425,15 +1441,10 @@ public class SummarySolver implements Solver {
                     collectIgnoredMethodReasons());
             result.storeResult(SUMMARY_APPLIED_COUNT_KEY,
                     summaryManager.getSummaryAppliedCount());
-            result.storeResult(JDK_SUMMARY_CATALOG_STATS_KEY,
-                    summaryManager.getJdkSummaryCatalogStats());
-            result.storeResult(JDK_SUMMARY_CATALOG_METHOD_SIGNATURES_KEY,
-                    summaryManager.getJdkSummaryCatalogMethodSignatures());
             Map<String, String> profilingArtifacts =
                     Maps.newLinkedHashMap();
             profilingArtifacts.putAll(pollutionProfiler.writeArtifacts());
             profilingArtifacts.putAll(summaryFrontierProfiler.writeArtifacts());
-            profilingArtifacts.putAll(heavyMethodProfiler.writeArtifacts());
             result.storeResult(PTA_PROFILING_ARTIFACTS_KEY,
                     profilingArtifacts);
             result.storeResult(PTA_CLASS_PROFILE_PATH_KEY,

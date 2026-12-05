@@ -23,6 +23,8 @@
 package pascal.taie.analysis.pta.core.solver;
 
 import pascal.taie.analysis.pta.pts.PointsToSet;
+import pascal.taie.language.type.ArrayType;
+import pascal.taie.language.type.ClassType;
 import pascal.taie.language.type.NullType;
 import pascal.taie.language.type.ReferenceType;
 import pascal.taie.language.type.Type;
@@ -61,9 +63,31 @@ public class TypeFilter implements Transfer {
     }
 
     private boolean isAssignable(Type from, Type to) {
-        return (from instanceof NullType)
-                ? to instanceof ReferenceType
-                : typeSystem.isSubtype(to, from);
+        if (from instanceof NullType) {
+            return to instanceof ReferenceType;
+        }
+        // A class outside the class hierarchy -- a phantom class under
+        // `--allow-phantom` -- has no known relationship to `to`, and
+        // ClassType#getJClass() returns null for it, which the hierarchy
+        // predicates dereference. Keeping the object is the sound choice:
+        // filtering it out would silently drop points-to objects (and with them
+        // any taint flow through an array or cast of that type).
+        if (isOutsideHierarchy(from) || isOutsideHierarchy(to)) {
+            return true;
+        }
+        return typeSystem.isSubtype(to, from);
+    }
+
+    private static boolean isOutsideHierarchy(Type type) {
+        if (type instanceof ClassType classType) {
+            return classType.getJClass() == null;
+        }
+        // An array of a phantom class is just as unresolvable: the hierarchy
+        // predicates reach the base type to compare the two arrays.
+        if (type instanceof ArrayType arrayType) {
+            return isOutsideHierarchy(arrayType.baseType());
+        }
+        return false;
     }
 
     @Override

@@ -1,5 +1,7 @@
 package pascal.taie.analysis.pta.core.solver;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import pascal.taie.analysis.graph.callgraph.CallKind;
 import pascal.taie.analysis.graph.callgraph.Edge;
 import pascal.taie.analysis.pta.plugin.container.ContainerAccessHandler;
@@ -10,15 +12,19 @@ import pascal.taie.analysis.pta.core.cs.context.Context;
 import pascal.taie.analysis.pta.core.cs.element.CSCallSite;
 import pascal.taie.analysis.pta.core.cs.element.CSManager;
 import pascal.taie.analysis.pta.core.cs.element.CSMethod;
+import pascal.taie.analysis.pta.core.cs.element.CSObj;
 import pascal.taie.analysis.pta.core.cs.element.CSVar;
 import pascal.taie.analysis.pta.core.cs.element.InstanceField;
 import pascal.taie.analysis.pta.core.cs.element.Pointer;
 import pascal.taie.analysis.pta.core.cs.selector.ContextSelector;
 import pascal.taie.analysis.pta.core.heap.HeapModel;
+import pascal.taie.analysis.pta.core.heap.MockObj;
+import pascal.taie.analysis.pta.core.heap.Obj;
 import pascal.taie.analysis.pta.plugin.container.HostMap.HostList;
 import pascal.taie.analysis.pta.plugin.container.HostMap.HostSet;
 import pascal.taie.analysis.pta.plugin.container.HostMap.HostSetFactory;
 import pascal.taie.analysis.pta.plugin.reflection.ReflectiveCallEdge;
+import pascal.taie.analysis.pta.plugin.taint.TypedTaintFilter;
 import pascal.taie.analysis.pta.pts.PointsToSet;
 import pascal.taie.config.AnalysisOptions;
 import pascal.taie.ir.exp.InvokeExp;
@@ -30,8 +36,12 @@ import pascal.taie.ir.stmt.StoreField;
 import pascal.taie.language.classes.JClass;
 import pascal.taie.language.classes.JField;
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.util.collection.Maps;
+import pascal.taie.util.collection.MultiMap;
 import pascal.taie.util.collection.Sets;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 
 import static pascal.taie.analysis.pta.plugin.container.ClassAndTypeClassifier.isHashtableClass;
@@ -39,6 +49,8 @@ import static pascal.taie.analysis.pta.plugin.container.ClassAndTypeClassifier.i
 import static pascal.taie.analysis.pta.plugin.dumper.HostListDumper.dumpHostLists;
 
 public class CutShortcutSolver extends DefaultSolver {
+
+    private static final Logger logger = LogManager.getLogger(CutShortcutSolver.class);
 
     private ContainerConfig containerConfig;
 
@@ -51,6 +63,77 @@ public class CutShortcutSolver extends DefaultSolver {
     private final Set<Invoke> recoveredCallSites = Sets.newSet();
 
     private final Set<JMethod> selectedMethods = Sets.newSet();
+
+    /**
+     * Taint-soundness recovery (2026-09-18): the cut/skip machinery below
+     * deletes propagation edges (RETURN edges of container-access methods,
+     * INSTANCE_STORE edges of innermost setters) and compensates real heap
+     * objects through the HostSet channel — but the taint analysis injects
+     * *synthetic* objects that never enter the host bookkeeping, so taint
+     * riding those edges silently disappeared (jeecg V3 ablation: empty cut
+     * list still lost 2 CVEs; ShenYu cutshortcut recall 1/6). The fix keeps
+     * the cut for real objects (the speedup) and lazily re-creates the
+     * deleted edge as soon as a taint object reaches its source pointer:
+     * under-approximation is repaired exactly where it mattered, at taint
+     * objects' rarity cost.
+     */
+    private final MultiMap<CSVar, Pointer> pendingCutReturns = Maps.newMultiMap();
+
+    private record PendingCutStore(CSVar from, CSVar base) {
+    }
+
+    private final MultiMap<CSVar, PendingCutStore> pendingCutStores = Maps.newMultiMap();
+
+    /** TEMP-COUNTERS: how often the taint recovery actually fired. */
+    private final java.util.concurrent.atomic.AtomicInteger recoveredReturnEdges =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger recoveredStoreEdges =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    public int recoveredReturnEdgeCount() {
+        return recoveredReturnEdges.get();
+    }
+
+    public int recoveredStoreEdgeCount() {
+        return recoveredStoreEdges.get();
+    }
+
+    private static boolean isTaintObj(Obj obj) {
+        return obj instanceof MockObj mockObj
+                // typed-taint-filter：精确 equals 放宽为描述串前缀匹配
+                // （"TaintObj" / "TaintObj[<TAG>]"）；无标签污点下逐字节同官方。
+                && TypedTaintFilter.isTaintDescriptor(
+                        mockObj.getDescriptor().toString());
+    }
+
+    private static boolean containsTaint(PointsToSet pts) {
+        for (CSObj csObj : pts) {
+            if (isTaintObj(csObj.getObject())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * When non-null, RETURN-edge cutting applies ONLY to these caller-visible
+     * callees instead of every container-access method. CutShortcut's built-in
+     * categorization over-kills on real projects (jeecg: 4 flows left of 25,
+     * 2 CVEs lost — legitimate taint passing through fastjson/Map access got
+     * cut), so the PM layer drives the cut set from taint-hub attribution.
+     */
+    private Set<JMethod> presetCutMethods;
+
+    public void presetCutMethods(Set<JMethod> methods) {
+        this.presetCutMethods = methods;
+    }
+
+    private boolean shouldCutReturnEdge(Invoke callSite, JMethod callee) {
+        if (presetCutMethods != null) {
+            return presetCutMethods.contains(callee);
+        }
+        return ContainerAccessHandler.CutReturnEdge(callSite, callee);
+    }
 
     public CutShortcutSolver(AnalysisOptions options, HeapModel heapModel,
                              ContextSelector contextSelector, CSManager csManager) {
@@ -171,7 +254,16 @@ public class CutShortcutSolver extends DefaultSolver {
         CSManager csManager = getCSManager();
         for (StoreField store : var.getStoreFields()) {
             // for StoreFields that are recognized as a setStatement, we skip the process
-            if (ignoredStoreFields.contains(store)) continue;
+            if (ignoredStoreFields.contains(store)) {
+                // Taint-soundness: remember the skipped store so a taint object
+                // reaching the stored value can restore the field edge later.
+                Var fromVar0 = store.getRValue();
+                if (isConcerned(fromVar0)) {
+                    pendingCutStores.put(csManager.getCSVar(context, fromVar0),
+                            new PendingCutStore(csManager.getCSVar(context, fromVar0), baseVar));
+                }
+                continue;
+            }
             Var fromVar = store.getRValue();
             if (isConcerned(fromVar)) {
                 CSVar from = csManager.getCSVar(context, fromVar);
@@ -182,6 +274,51 @@ public class CutShortcutSolver extends DefaultSolver {
                     addPFGEdge(from, instField, PointerFlowEdge.Kind.INSTANCE_STORE, field.getType()
                     );
                 });
+            }
+        }
+    }
+
+    @Override
+    public void addPointsTo(Pointer pointer, PointsToSet pts) {
+        super.addPointsTo(pointer, pts);
+        if (!(pointer instanceof CSVar csVar) || !containsTaint(pts)) {
+            return;
+        }
+        // A taint object arrived at a pointer whose outgoing edges may have
+        // been cut for speed — restore them so taint propagates like any
+        // real object would have through the uncut analysis.
+        if (!pendingCutReturns.get(csVar).isEmpty()) {
+            List<Pointer> targets = new ArrayList<>(pendingCutReturns.get(csVar));
+            pendingCutReturns.removeAll(csVar);
+            recoveredReturnEdges.addAndGet(targets.size());
+            logger.info("[taint-recovery] RETURN edges restored at {} ({} targets)",
+                    csVar.getVar(), targets.size());
+            for (Pointer target : targets) {
+                addPFGEdge(csVar, target, PointerFlowEdge.Kind.RETURN);
+            }
+        }
+        if (!pendingCutStores.get(csVar).isEmpty()) {
+            CSManager csManager = getCSManager();
+            List<PendingCutStore> stores = new ArrayList<>(pendingCutStores.get(csVar));
+            pendingCutStores.removeAll(csVar);
+            recoveredStoreEdges.addAndGet(stores.size());
+            for (PendingCutStore pending : stores) {
+                // un-ignore the store so later base-pts arrivals process it,
+                // and cover the objects the base already has now.
+                StoreField matched = null;
+                for (StoreField store : pending.base().getVar().getStoreFields()) {
+                    if (ignoredStoreFields.contains(store)
+                            && store.getRValue().equals(pending.from().getVar())) {
+                        matched = store;
+                        break;
+                    }
+                }
+                if (matched == null) {
+                    continue;
+                }
+                ignoredStoreFields.remove(matched);
+                processInstanceStore(pending.base(),
+                        getPointsToSetOf(csManager.getCSVar(pending.base().getContext(), pending.base().getVar())));
             }
         }
     }
@@ -241,14 +378,37 @@ public class CutShortcutSolver extends DefaultSolver {
                     }
                 }
                 // pass results to LHS variable
-                if (!ContainerAccessHandler.CutReturnEdge(callSite, callee) || recoveredCallSites.contains(callSite)) {
+                if (!shouldCutReturnEdge(callSite, callee) || recoveredCallSites.contains(callSite)) {
                     Var lhs = callSite.getResult();
                     if (lhs != null && isConcerned(lhs)) {
                         CSVar csLHS = csManager.getCSVar(callerCtx, lhs);
                         for (Var ret : callee.getIR().getReturnVars()) {
-                            if (isConcerned(ret) && !specialHandledReturnVars.contains(ret)) {
+                            if (isConcerned(ret)) {
+                                if (specialHandledReturnVars.contains(ret)) {
+                                    // v4: these are re-routed by FieldAccessHandler's
+                                    // in-edge redirection, which excludes NON_RELAY_GET
+                                    // edges and only sees edges existing at reroute
+                                    // time — record them so a late-arriving taint can
+                                    // still restore the direct RETURN edge.
+                                    pendingCutReturns.put(
+                                            csManager.getCSVar(calleeCtx, ret), csLHS);
+                                } else {
+                                    CSVar csRet = csManager.getCSVar(calleeCtx, ret);
+                                    addPFGEdge(csRet, csLHS, PointerFlowEdge.Kind.RETURN);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Edge deleted for speed; remember it so a taint object
+                    // reaching the return var can restore the propagation.
+                    Var lhs = callSite.getResult();
+                    if (lhs != null && isConcerned(lhs)) {
+                        CSVar csLHS = csManager.getCSVar(callerCtx, lhs);
+                        for (Var ret : callee.getIR().getReturnVars()) {
+                            if (isConcerned(ret)) {
                                 CSVar csRet = csManager.getCSVar(calleeCtx, ret);
-                                addPFGEdge(csRet, csLHS, PointerFlowEdge.Kind.RETURN);
+                                pendingCutReturns.put(csRet, csLHS);
                             }
                         }
                     }

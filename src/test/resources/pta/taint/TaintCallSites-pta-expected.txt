@@ -1,0 +1,2 @@
+Detected 1 taint flow(s):
+TaintFlow{<TaintCallSites: void callerA()>[0@L8] $r0 = invokestatic TaintCallSites.source()/result -> <TaintCallSites: void callerA()>[1@L9] invokestatic TaintCallSites.sink($r0)/0}

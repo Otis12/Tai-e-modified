@@ -197,6 +197,11 @@ public class ContainerAccessHandler implements Plugin {
             csVar.getHostList().addHostSet(COL_0, colSet);
             onNewHostEntry(csVar, COL_0, colSet);
         }
+        // NOTE(2026-09-18): a v3 experiment bridged our taint objects into
+        // taintHost() here; the engine's own recovery rails fired 114x on
+        // jeecg yet recovered none of the lost flows (the kill is upstream
+        // of host exits), so the bridge was reverted to keep the baseline
+        // behavior pristine. See rq1-jeecg10-summary.md appendix.
     }
 
     @Override

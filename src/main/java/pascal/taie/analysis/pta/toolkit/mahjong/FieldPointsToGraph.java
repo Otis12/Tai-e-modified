@@ -58,7 +58,7 @@ class FieldPointsToGraph {
             for (LoadField load : var.getLoadFields()) {
                 if (isConcerned(load.getRValue())) {
                     for (Obj baseObj : pta.getPointsToSet(var)) {
-                        //javaparser debug: resolveNullable 避免解析失败
+                        // 防御性解析：符号可能无法解析
                         JField jfield = load.getFieldRef().resolveNullable();
                         if (jfield == null) continue;
                         Field field = factory.get(jfield);

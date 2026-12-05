@@ -151,6 +151,10 @@ public class Options implements Serializable {
         return javaVersion;
     }
 
+    public void setJavaVersion(int javaVersion) {
+        this.javaVersion = javaVersion;
+    }
+
     @JsonProperty
     @Option(names = {"-pp", "--prepend-JVM"},
             description = "Prepend class path of current JVM to Tai-e's class path" +
@@ -347,7 +351,7 @@ public class Options implements Serializable {
         }
     }
 
-    static int getCurrentJavaVersion() {
+    public static int getCurrentJavaVersion() {
         String version = System.getProperty("java.version");
         String[] splits = version.split("\\.");
         int i0 = Integer.parseInt(splits[0]);

@@ -26,8 +26,10 @@ import pascal.taie.util.collection.Views;
 
 import javax.annotation.Nullable;
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Represents annotations in the program.
@@ -56,7 +58,10 @@ public class Annotation implements Serializable {
     public Annotation(String annotationType,
                       Map<String, Element> elements) {
         this.annotationType = annotationType;
-        this.elements = Map.copyOf(elements);
+        // Keep a canonical element order: Map.copyOf() yields an immutable map
+        // whose iteration order is salted per JVM run, which made toString()
+        // (and anything serialising it) differ between otherwise identical runs.
+        this.elements = Collections.unmodifiableMap(new TreeMap<>(elements));
     }
 
     public String getType() {

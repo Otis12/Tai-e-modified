@@ -25,6 +25,8 @@ package pascal.taie.analysis.pta.plugin.taint;
 import pascal.taie.language.classes.JMethod;
 import pascal.taie.language.type.Type;
 
+import javax.annotation.Nullable;
+
 /**
  * Represents sources which generate taint objects on method parameters.
  *
@@ -33,13 +35,38 @@ import pascal.taie.language.type.Type;
  *                 receive inputs (treated as taints).
  * @param indexRef the index of the tainted reference.
  * @param type     the type of the generated taint object.
+ * @param taintType optional typed-taint-filter label stamped on the taint
+ *                  object description ({@code null} = official untagged form).
+ * @param dtoField 字段级 source 键（组合轮, 2026-11-13；taint config 条目
+ *                 {@code field: <属性名>}）。非 null 且 index 为 VAR 时，
+ *                 参数变量只落一个 mock DTO 对象，污点只进该字段的读通道
+ *                 （原生 instanceField + DTO 键字段单元），不标脏整个对象；
+ *                 null = 官方对象级 VAR 注入，行为逐字节不变。
  */
-public record ParamSource(JMethod method, IndexRef indexRef, Type type)
+public record ParamSource(JMethod method, IndexRef indexRef, Type type,
+                          @Nullable String taintType,
+                          @Nullable String dtoField)
         implements Source {
+
+    public ParamSource(JMethod method, IndexRef indexRef, Type type) {
+        this(method, indexRef, type, null);
+    }
+
+    public ParamSource(JMethod method, IndexRef indexRef, Type type,
+                       @Nullable String taintType) {
+        this(method, indexRef, type, taintType, null);
+    }
 
     @Override
     public String toString() {
-        return String.format("{ kind: \"param\", method: \"%s\", index: \"%s\", type: \"%s\" }",
+        String base = String.format("{ kind: \"param\", method: \"%s\", index: \"%s\", type: \"%s\"",
                 method, indexRef, type);
+        if (taintType != null) {
+            base += ", taintType: \"" + taintType + "\"";
+        }
+        if (dtoField != null) {
+            base += ", field: \"" + dtoField + "\"";
+        }
+        return base + " }";
     }
 }

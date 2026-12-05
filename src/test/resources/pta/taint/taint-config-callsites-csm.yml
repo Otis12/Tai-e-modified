@@ -1,0 +1,11 @@
+sources:
+  - kind: call
+    method: "<TaintCallSitesCSM: java.lang.String source()>"
+    index: "result"
+    callsites:
+      - "<TaintCallSitesCSM: void callerA()>"
+
+sinks:
+  - { method: "<TaintCallSitesCSM: void sink(java.lang.String)>", index: 0 }
+
+call-site-mode: true

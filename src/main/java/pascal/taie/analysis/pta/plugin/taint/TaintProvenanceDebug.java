@@ -190,8 +190,10 @@ public final class TaintProvenanceDebug {
     }
 
     private static boolean isTaintObj(Obj obj) {
+        // typed-taint-filter（2026-11-12）：前缀匹配覆盖 "TaintObj[<TAG>]"
+        // 带标签形态；无标签污点下谓词逐字节同官方精确匹配。
         return obj instanceof MockObj mockObj
-                && "TaintObj".equals(mockObj.getDescriptor().string());
+                && TypedTaintFilter.isTaintDescriptor(mockObj.getDescriptor().string());
     }
 
     private static String sourceOf(Obj obj) {

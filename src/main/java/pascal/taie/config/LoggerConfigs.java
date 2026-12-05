@@ -25,9 +25,7 @@ package pascal.taie.config;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LoggerContext;
-import org.apache.logging.log4j.core.appender.FileAppender;
 import org.apache.logging.log4j.core.config.Configuration;
-import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Reconfigurable;
 
 import java.io.File;
@@ -42,14 +40,9 @@ public final class LoggerConfigs {
     private static final String LOG_FILE = "tai-e.log";
 
     /**
-     * The name of the console appender added in log4j2.yml
+     * System property read by {@code log4j2.yml} to locate the run log.
      */
-    private static final String CONSOLE_APPENDER_NAME = "STDOUT";
-
-    /**
-     * The name of the file appender which will be added to the root logger
-     */
-    private static final String FILE_APPENDER_NAME = "FILE";
+    private static final String LOG_DIR_PROPERTY = "tai-e.log.dir";
 
     private LoggerConfigs() {
     }
@@ -69,25 +62,22 @@ public final class LoggerConfigs {
     }
 
     /**
-     * Set the log output file based on the given output dir.
+     * Writes the run log into the given output directory.
+     * <p>
+     * The appender itself is declared in {@code log4j2.yml}, pointing at
+     * {@code ${sys:tai-e.log.dir}/tai-e.log}. It must be declared rather than
+     * attached programmatically because log4j2 ends up with more than one
+     * LoggerContext here: the analysis logs through log4j2 directly, while the
+     * Spring/WEC plugins log through the SLF4J bridge, which resolves a context
+     * of its own. An appender added at runtime only reaches one of them, so the
+     * archived log used to silently drop every SLF4J-originated line.
      */
     public static void setOutput(File outputDir) {
-        LoggerContext ctx = ((org.apache.logging.log4j.core.Logger) logger).getContext();
-        Configuration config = ctx.getConfiguration();
-        // new a file appender
-        FileAppender fileAppender = FileAppender
-                .newBuilder()
-                .setName(FILE_APPENDER_NAME)
-                .setLayout(config.getAppender(CONSOLE_APPENDER_NAME).getLayout())
-                .withFileName(new File(outputDir, LOG_FILE).getAbsolutePath())
-                .withAppend(false)
-                .build();
-        // add the appender to the configuration
-        config.addAppender(fileAppender);
-        // add the appender ref to the root logger
-        LoggerConfig rootLogger = config.getRootLogger();
-        rootLogger.addAppender(fileAppender, rootLogger.getLevel(), rootLogger.getFilter());
-        fileAppender.start();
-        logger.info("Writing log to {}", fileAppender.getFileName());
+        System.setProperty(LOG_DIR_PROPERTY, outputDir.getAbsolutePath());
+        // Re-read log4j2.yml so this context's appender picks up the property
+        // above. The SLF4J context initialises later and reads it directly.
+        reconfigure();
+        logger.info("Writing log to {}",
+                new File(outputDir, LOG_FILE).getAbsolutePath());
     }
 }

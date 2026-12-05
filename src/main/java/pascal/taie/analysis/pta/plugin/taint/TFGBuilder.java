@@ -166,7 +166,7 @@ public class TFGBuilder {
                 Node node = ofg.getVarNode(baseVar);
                 yield node != null ? Stream.of(node) : Stream.empty();
             }
-            case ARRAY -> pta.getPointsToSet(baseVar)
+            case ARRAY, ELEMENT -> pta.getPointsToSet(baseVar)
                     .stream()
                     .map(ofg::getArrayIndexNode)
                     .filter(Objects::nonNull);

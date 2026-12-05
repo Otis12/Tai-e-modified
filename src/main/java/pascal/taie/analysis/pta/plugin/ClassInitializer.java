@@ -63,7 +63,7 @@ public class ClassInitializer implements Plugin {
             }
         } else if (stmt instanceof FieldStmt<?, ?> fieldStmt) {
             if (fieldStmt.isStatic()) {
-                //javaparser debug: resolveNullable 避免解析失败
+                // 防御性解析：符号可能无法解析
                 JField field = fieldStmt.getFieldRef().resolveNullable();
                 if (field != null) {
                     solver.initializeClass(field.getDeclaringClass());

@@ -51,5 +51,22 @@ public interface TypeSystem extends Serializable {
 
     boolean isSubtype(Type supertype, Type subtype);
 
+    /**
+     * @return if {@code left = right} is valid (assignable).
+     */
+    default boolean isAssignable(Type left, Type right) {
+        if (left == right) {
+            return true;
+        } else if (left instanceof ReferenceType) {
+            return isSubtype(left, right);
+        } else {
+            return canHoldInt(left) && canHoldInt(right);
+        }
+    }
+
     boolean isPrimitiveType(String typeName);
+
+    static boolean canHoldInt(Type type) {
+        return type instanceof PrimitiveType p && p.asInt();
+    }
 }

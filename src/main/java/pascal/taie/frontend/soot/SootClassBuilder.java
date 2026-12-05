@@ -116,15 +116,6 @@ class SootClassBuilder implements JClassBuilder {
     @Override
     public Collection<JMethod> getDeclaredMethods() {
         return Lists.map(sootClass.getMethods(), converter::convertMethod);
-        //javaparser debug start
-//        logger.debug("SootClassBuilder.getDeclaredMethods() 开始处理: {}", sootClass.getName());
-//        logger.debug("  sootClass.getMethods().size() = {}", sootClass.getMethods().size());
-//        Collection<JMethod> result = Lists.map(sootClass.getMethods(), converter::convertMethod);
-//        logger.debug("SootClassBuilder.getDeclaredMethods() 完成: {} -> 转换了 {} 个方法",
-//                sootClass.getName(), result.size());
-//        return result;
-
-        //javaparser debug end
     }
 
     @Override

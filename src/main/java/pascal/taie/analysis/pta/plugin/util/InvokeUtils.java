@@ -87,7 +87,7 @@ public final class InvokeUtils {
             case BASE -> ((InvokeInstanceExp) invokeExp).getBase();
             case RESULT -> callSite.getResult();
             default -> {
-                // javaparser debug: bounds check to handle mismatched taint rules
+                // bounds check: taint rules may not match the call site
                 if (index >= invokeExp.getArgCount()) {
                     yield null;
                 }
