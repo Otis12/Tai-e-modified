@@ -51,6 +51,7 @@ import pascal.taie.ir.stmt.LoadField;
 import pascal.taie.ir.stmt.Stmt;
 import pascal.taie.ir.stmt.StoreField;
 import pascal.taie.language.classes.ClassHierarchy;
+import pascal.taie.language.classes.JClass;
 import pascal.taie.language.classes.JField;
 import pascal.taie.language.classes.JMethod;
 import pascal.taie.language.type.Type;
@@ -221,6 +222,18 @@ public class TransferHandler extends OnFlyHandler {
      */
     public final boolean keyAwareTransfer;
 
+    /**
+     * When {@code synthetic-fine-cells} (FineCellsPlugin) is active, suppress
+     * coarse whole-container {@code Map.put(k,v)->base} and
+     * {@code Map.get(k) base->result} transfer rules in application methods so
+     * they do not bypass key-sensitive container isolation.
+     */
+    public final boolean fineCellsSuppressMap;
+
+    private final JClass mapClass;
+
+    private final AtomicLong fineCellsMapSkips = new AtomicLong();
+
     private final ClassHierarchy hierarchy;
 
     private final TypeSystem typeSystem;
@@ -330,6 +343,15 @@ public class TransferHandler extends OnFlyHandler {
             }
         }
         this.keyAwareTransfer = awareEnabled;
+        Object fcFlag = solver.getOptions().has("synthetic-fine-cells")
+                ? solver.getOptions().get("synthetic-fine-cells") : null;
+        this.fineCellsSuppressMap = fcFlag != null
+                && !"false".equalsIgnoreCase(String.valueOf(fcFlag).trim())
+                && !String.valueOf(fcFlag).trim().isEmpty();
+        this.mapClass = this.fineCellsSuppressMap ? hierarchy.getClass("java.util.Map") : null;
+        if (this.fineCellsSuppressMap) {
+            logger.info("[transfer-fine-cells] synthetic-fine-cells on: suppressing coarse Map.put/get whole-object transfers in app methods");
+        }
         // 语句级作用域开关（粒度四件套④，默认关 = 语句级键惰性）。防御式
         // 解析（r3 教训：选项可能 Boolean 或 String；has() 先于 get()——
         // 旧 jar 的 tai-e-analyses.yml 未登记本键时 get 抛 ConfigException）。
@@ -367,6 +389,10 @@ public class TransferHandler extends OnFlyHandler {
         }
         if (keyAwareTransfer && tryKeyAwareDelivery(context, callSite, transfer)) {
             return; // key-aware cell delivery replaced the default one
+        }
+        if (fineCellsSuppressMap && isCoarseMapTransferReplacedByFineCells(callSite, transfer)) {
+            fineCellsMapSkips.incrementAndGet();
+            return; // FineCellsPlugin handles Map put/get per-(obj, key) and tainted-Map receiver reads
         }
         IndexRef from = transfer.from();
         IndexRef to = transfer.to();
@@ -461,6 +487,33 @@ public class TransferHandler extends OnFlyHandler {
      * @return true when this call site is key-aware and the default
      * delivery must be skipped; false = fall through unchanged.
      */
+    private boolean isCoarseMapTransferReplacedByFineCells(Invoke callSite, TaintTransfer transfer) {
+        if (mapClass == null || !callSite.getContainer().getDeclaringClass().isApplication()) {
+            return false;
+        }
+        JMethod m = transfer.method();
+        if (!hierarchy.isSubclass(mapClass, m.getDeclaringClass())) {
+            return false;
+        }
+        int argCount = callSite.getInvokeExp().getArgCount();
+        if (argCount != 2) {
+            return false;
+        }
+        Var keyArg = callSite.getInvokeExp().getArg(0);
+        if (keyArg.isConst() && !(keyArg.getConstValue() instanceof pascal.taie.ir.exp.StringLiteral)) {
+            return false;
+        }
+        String name = m.getName();
+        IndexRef to = transfer.to();
+        // Suppress ONLY coarse Map.put/putIfAbsent (-> base) in app methods so normal Maps do not
+        // become whole-object tainted across keys (FineCellsPlugin handles per-(obj, key) put->get).
+        // Keep Map.get/getOrDefault (base -> result) intact so directly-tainted Map sources
+        // (e.g., @RequestBody Map / field Map sources) remain 100% sound.
+        return ("put".equals(name) || "putIfAbsent".equals(name))
+                && to.kind() == IndexRef.Kind.VAR
+                && to.index() == InvokeUtils.BASE;
+    }
+
     private boolean tryKeyAwareDelivery(Context context, Invoke callSite,
                                         TaintTransfer transfer) {
         IndexRef from = transfer.from();
@@ -806,6 +859,10 @@ public class TransferHandler extends OnFlyHandler {
             logger.info("[scoped-transfer] scope rejections: {} "
                     + "(dedup-logged shapes: {})", scopedSkips.get(),
                     scopedSkipLogged.size());
+        }
+        if (fineCellsSuppressMap) {
+            logger.info("[transfer-fine-cells] coarse Map.put/get transfers suppressed: {}",
+                    fineCellsMapSkips.get());
         }
     }
 }
