@@ -27,8 +27,11 @@ import pascal.taie.analysis.pta.core.cs.element.CSCallSite;
 import pascal.taie.analysis.pta.core.cs.element.CSMethod;
 import pascal.taie.analysis.pta.core.cs.element.CSObj;
 import pascal.taie.analysis.pta.core.heap.Obj;
+import pascal.taie.ir.IR;
 import pascal.taie.language.classes.JMethod;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.function.Predicate;
 
 /**
@@ -36,6 +39,8 @@ import java.util.function.Predicate;
  * for part of methods and objects.
  */
 class SelectiveSelector implements ContextSelector {
+
+    private static final int MAX_INHERIT_HELPER_STMTS = 350;
 
     /**
      * Delegate context selector.
@@ -52,11 +57,57 @@ class SelectiveSelector implements ContextSelector {
      */
     private final Predicate<Obj> isCSObj;
 
+    /**
+     * Optional 1-hop bounded helper context inheritance (default false).
+     */
+    private final boolean inheritHelpers;
+
+    private final Map<JMethod, Boolean> inheritableCache;
+
     SelectiveSelector(ContextSelector delegate,
                       Predicate<JMethod> isCSMethod, Predicate<Obj> isCSObj) {
+        this(delegate, isCSMethod, isCSObj, false);
+    }
+
+    SelectiveSelector(ContextSelector delegate,
+                      Predicate<JMethod> isCSMethod, Predicate<Obj> isCSObj,
+                      boolean inheritHelpers) {
         this.delegate = delegate;
         this.isCSMethod = isCSMethod;
         this.isCSObj = isCSObj;
+        this.inheritHelpers = inheritHelpers;
+        this.inheritableCache = inheritHelpers ? new HashMap<>() : null;
+    }
+
+    private boolean canInheritContext(CSCallSite callSite, JMethod callee) {
+        if (!inheritHelpers) {
+            return false;
+        }
+        Context callerCtx = callSite.getContext();
+        if (callerCtx == null || callerCtx.getLength() == 0) {
+            return false;
+        }
+        if (!callee.isApplication() || callee.isStaticInitializer()
+                || callee.isAbstract() || callee.isNative()) {
+            return false;
+        }
+        CSMethod container = callSite.getContainer();
+        if (container == null) {
+            return false;
+        }
+        JMethod caller = container.getMethod();
+        if (!isCSMethod.test(caller)
+                && !caller.getDeclaringClass().equals(callee.getDeclaringClass())) {
+            return false;
+        }
+        return inheritableCache.computeIfAbsent(callee, m -> {
+            try {
+                IR ir = m.getIR();
+                return ir != null && ir.getStmts().size() <= MAX_INHERIT_HELPER_STMTS;
+            } catch (Exception e) {
+                return false;
+            }
+        });
     }
 
     @Override
@@ -66,16 +117,22 @@ class SelectiveSelector implements ContextSelector {
 
     @Override
     public Context selectContext(CSCallSite callSite, JMethod callee) {
-        return isCSMethod.test(callee) ?
-                delegate.selectContext(callSite, callee) :
-                delegate.getEmptyContext();
+        if (isCSMethod.test(callee)) {
+            return delegate.selectContext(callSite, callee);
+        }
+        return canInheritContext(callSite, callee)
+                ? callSite.getContext()
+                : delegate.getEmptyContext();
     }
 
     @Override
     public Context selectContext(CSCallSite callSite, CSObj recv, JMethod callee) {
-        return isCSMethod.test(callee) ?
-                delegate.selectContext(callSite, recv, callee) :
-                delegate.getEmptyContext();
+        if (isCSMethod.test(callee)) {
+            return delegate.selectContext(callSite, recv, callee);
+        }
+        return canInheritContext(callSite, callee)
+                ? callSite.getContext()
+                : delegate.getEmptyContext();
     }
 
     @Override

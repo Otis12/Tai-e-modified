@@ -54,6 +54,8 @@ import pascal.taie.language.classes.ClassHierarchy;
 import pascal.taie.language.classes.JClass;
 import pascal.taie.language.classes.JField;
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.type.ArrayType;
+import pascal.taie.language.type.PrimitiveType;
 import pascal.taie.language.type.Type;
 import pascal.taie.language.type.TypeSystem;
 import pascal.taie.util.AnalysisException;
@@ -418,6 +420,16 @@ public class TransferHandler extends OnFlyHandler {
                     solver.addPFGEdge(
                             new TaintTransferEdge(csFrom, csTo, transfer, callSite),
                             tf);
+                    // Java varargs / reference-array parameters (e.g., foo(Object...))
+                    // store tainted arguments in the array element slot arr[*] via aastore
+                    // rather than tainting the array reference itself; read arr[*] too.
+                    if (fromVar.getType() instanceof ArrayType arrType
+                            && !(arrType.elementType() instanceof PrimitiveType)) {
+                        TransferInfo arrInfo = new TransferInfo(
+                                Kind.ARRAY_TO_VAR, toVar, transfer, null);
+                        transferInfos.put(fromVar, arrInfo);
+                        transferTaint(solver.getPointsToSetOf(csFrom), context, arrInfo);
+                    }
                     yield null;
                 }
                 // ELEMENT reuses the array mechanics: the transfer writes into

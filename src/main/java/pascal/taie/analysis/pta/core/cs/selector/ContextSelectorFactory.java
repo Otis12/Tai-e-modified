@@ -92,6 +92,12 @@ public class ContextSelectorFactory {
         return makeSelectiveSelector(cs, csMethods::contains, o -> true);
     }
 
+    public static ContextSelector makeSelectiveSelector(
+            String cs, Set<JMethod> csMethods, boolean inheritHelpers) {
+        return new SelectiveSelector(
+                makePlainSelector(cs), csMethods::contains, o -> true, inheritHelpers);
+    }
+
     /**
      * @return a selective context selector which applies given context sensitivity
      * variant (specified by cs) to part of methods (specified by isCSMethod)

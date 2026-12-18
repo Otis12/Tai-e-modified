@@ -167,6 +167,10 @@
     # 语句。表项 = (method, callsite-set)，SelectiveSelector 的方法级
     # 表项加维；表外方法恒 CI。缺省/文件缺失/零可解析方法 = 官方 plain
     # selector，行为逐字节不变。
+    selective-2call-inherit-helpers: false # true = 1-hop bounded application helper
+    # context inheritance under selective-2call: when a selected CS method invokes a
+    # bounded non-selected application helper (or same-class overload/private helper),
+    # inherit callerCtx without extending stack depth to prevent context collapse.
     field-source-nested: null # true = 嵌套字段源 (org.fudan.secsys 系
     # taint 引擎, SourceHandler, 2026-11-16 粒度四件套②探针)：字段级 param
     # source 的 `field:` 键支持点路径 + 列表通配（`allFields.*.originName` /
@@ -316,6 +320,10 @@
     synthetic-fine-cells-receivers: null # 接收者对象门: local（缺省,
     # 局部应用容器 = NestedCells 同面）| any（全部容器对象——f2 替换
     # 泵通道臂用）。缺省 null = local。
+    synthetic-custom-containers-file: null # JSON 路径 = 开放式自定义容器/包装器协议
+    # (org.fudan.secsys.plugins.CustomContainerProtocol / FineCellsPlugin):
+    # 由大模型从第 1 遍 CI 串污类中自动推断出的非 JDK 键值容器、泛型包装器读写协议。
+    # 缺省 null = 关（与旧行为逐字节同）。
     enum-registry-accessors: null # 逗号分隔 "类#方法名" 枚举分发访问器清单
     # (org.fudan.secsys.plugins.EnumRegistryPlugin, 2026-11-23 探针): 对清单
     # 指名的静态访问器（枚举域分发 get/lookup 族与 values 族）在应用方法

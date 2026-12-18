@@ -126,7 +126,14 @@ public class PointerAnalysis extends ProgramAnalysis<PointerAnalysisResult> {
                 String configPath = advanced.substring("selective-2call=".length());
                 Set<JMethod> methods = loadSelectiveMethods(configPath);
                 if (!methods.isEmpty()) {
-                    selector = ContextSelectorFactory.makeSelectiveSelector(cs, methods);
+                    boolean inheritHelpers = options.has("selective-2call-inherit-helpers")
+                            && options.getBoolean("selective-2call-inherit-helpers");
+                    selector = ContextSelectorFactory.makeSelectiveSelector(
+                            cs, methods, inheritHelpers);
+                    if (inheritHelpers) {
+                        logger.info("Selective 2-call: {} methods (1-hop helper context inheritance ON)",
+                                methods.size());
+                    }
                 }
             } else {
                 // run context-insensitive analysis as pre-analysis
