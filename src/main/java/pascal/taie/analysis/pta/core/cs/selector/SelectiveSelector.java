@@ -28,7 +28,12 @@ import pascal.taie.analysis.pta.core.cs.element.CSMethod;
 import pascal.taie.analysis.pta.core.cs.element.CSObj;
 import pascal.taie.analysis.pta.core.heap.Obj;
 import pascal.taie.ir.IR;
+import pascal.taie.ir.stmt.Invoke;
+import pascal.taie.ir.stmt.New;
+import pascal.taie.ir.stmt.Stmt;
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.type.PrimitiveType;
+import pascal.taie.language.type.VoidType;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -41,6 +46,9 @@ import java.util.function.Predicate;
 class SelectiveSelector implements ContextSelector {
 
     private static final int MAX_INHERIT_HELPER_STMTS = 350;
+    private static final int MAX_FACTORY_STMTS = 60;
+    private static final int MAX_CTOR_STMTS = 40;
+    private static final int MAX_FLUENT_STMTS = 15;
 
     /**
      * Delegate context selector.
@@ -62,7 +70,14 @@ class SelectiveSelector implements ContextSelector {
      */
     private final boolean inheritHelpers;
 
+    /**
+     * Cross-class lightweight factory / Lombok @Builder / value-object context transport
+     * (passes existing non-empty caller context unchanged; mathematically bounded).
+     */
+    private final boolean inheritFactories;
+
     private final Map<JMethod, Boolean> inheritableCache;
+    private final Map<JMethod, Boolean> factoryCache;
 
     SelectiveSelector(ContextSelector delegate,
                       Predicate<JMethod> isCSMethod, Predicate<Obj> isCSObj) {
@@ -76,7 +91,52 @@ class SelectiveSelector implements ContextSelector {
         this.isCSMethod = isCSMethod;
         this.isCSObj = isCSObj;
         this.inheritHelpers = inheritHelpers;
+        this.inheritFactories = inheritHelpers
+                && Boolean.parseBoolean(System.getProperty("wca.selective.factory.inherit", "true"));
         this.inheritableCache = inheritHelpers ? new HashMap<>() : null;
+        this.factoryCache = inheritFactories ? new HashMap<>() : null;
+    }
+
+    private boolean isLightweightFactoryOrBuilder(JMethod callee) {
+        if (!inheritFactories) {
+            return false;
+        }
+        return factoryCache.computeIfAbsent(callee, m -> {
+            try {
+                IR ir = m.getIR();
+                if (ir == null) {
+                    return false;
+                }
+                var stmts = ir.getStmts();
+                int n = stmts.size();
+                if (n > MAX_FACTORY_STMTS) {
+                    return false;
+                }
+                boolean hasNew = false;
+                int invokeCount = 0;
+                for (Stmt stmt : stmts) {
+                    if (stmt instanceof New) {
+                        hasNew = true;
+                    } else if (stmt instanceof Invoke) {
+                        invokeCount++;
+                    }
+                }
+                // 1. Lightweight factory / Lombok @Builder allocator (builder(), build(), of(), create())
+                boolean refReturn = !(m.getReturnType() instanceof PrimitiveType)
+                        && !(m.getReturnType() instanceof VoidType);
+                if (hasNew && refReturn && invokeCount <= 3) {
+                    return true;
+                }
+                // 2. Lightweight value-object / builder constructor (<init>)
+                if (m.isConstructor() && n <= MAX_CTOR_STMTS && invokeCount <= 2) {
+                    return true;
+                }
+                // 3. Pure field getter / setter / fluent builder mutator (no nested calls)
+                return n <= MAX_FLUENT_STMTS && invokeCount == 0;
+            } catch (Exception e) {
+                return false;
+            }
+        });
     }
 
     private boolean canInheritContext(CSCallSite callSite, JMethod callee) {
@@ -98,7 +158,7 @@ class SelectiveSelector implements ContextSelector {
         JMethod caller = container.getMethod();
         if (!isCSMethod.test(caller)
                 && !caller.getDeclaringClass().equals(callee.getDeclaringClass())) {
-            return false;
+            return isLightweightFactoryOrBuilder(callee);
         }
         return inheritableCache.computeIfAbsent(callee, m -> {
             try {
