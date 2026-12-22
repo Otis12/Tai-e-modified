@@ -234,6 +234,10 @@ public class TransferHandler extends OnFlyHandler {
 
     private final JClass mapClass;
 
+    private final JClass collectionClass;
+
+    private final JClass iterableClass;
+
     private final AtomicLong fineCellsMapSkips = new AtomicLong();
 
     private final ClassHierarchy hierarchy;
@@ -351,8 +355,10 @@ public class TransferHandler extends OnFlyHandler {
                 && !"false".equalsIgnoreCase(String.valueOf(fcFlag).trim())
                 && !String.valueOf(fcFlag).trim().isEmpty();
         this.mapClass = this.fineCellsSuppressMap ? hierarchy.getClass("java.util.Map") : null;
+        this.collectionClass = this.fineCellsSuppressMap ? hierarchy.getClass("java.util.Collection") : null;
+        this.iterableClass = this.fineCellsSuppressMap ? hierarchy.getClass("java.lang.Iterable") : null;
         if (this.fineCellsSuppressMap) {
-            logger.info("[transfer-fine-cells] synthetic-fine-cells on: suppressing coarse Map.put/get whole-object transfers in app methods");
+            logger.info("[transfer-fine-cells] synthetic-fine-cells on: suppressing coarse Map/Collection write transfers in app methods");
         }
         // 语句级作用域开关（粒度四件套④，默认关 = 语句级键惰性）。防御式
         // 解析（r3 教训：选项可能 Boolean 或 String；has() 先于 get()——
@@ -430,6 +436,14 @@ public class TransferHandler extends OnFlyHandler {
                         transferInfos.put(fromVar, arrInfo);
                         transferTaint(solver.getPointsToSetOf(csFrom), context, arrInfo);
                     }
+                    // When FineCells replaces coarse Map/Collection writes, external
+                    // container-consuming transfers (e.g., ProcessBuilder.<init>(List),
+                    // String.join(sep, Iterable)) read per-instance container elements.
+                    if (fineCellsSuppressMap
+                            && !isMapOrCollectionMethod(transfer.method())
+                            && mayHoldContainerVar(fromVar)) {
+                        KeyFieldCells.registerContainerConsumer(solver, csFrom, csTo, tf);
+                    }
                     yield null;
                 }
                 // ELEMENT reuses the array mechanics: the transfer writes into
@@ -456,6 +470,12 @@ public class TransferHandler extends OnFlyHandler {
             TransferInfo info = new TransferInfo(kind, toVar, transfer, null);
             transferInfos.put(fromVar, info);
             transferTaint(solver.getPointsToSetOf(csFrom), context, info);
+            if (fineCellsSuppressMap
+                    && from.kind() == IndexRef.Kind.ELEMENT
+                    && !isMapOrCollectionMethod(transfer.method())) {
+                KeyFieldCells.registerContainerConsumer(
+                        solver, csFrom, csTo, getTransferFunction(transfer.type()));
+            }
         } else { // ignore other cases
             logger.warn("TaintTransfer {} -> {} (in {}) is not supported",
                     transfer, from.kind(), to.kind());
@@ -500,30 +520,65 @@ public class TransferHandler extends OnFlyHandler {
      * delivery must be skipped; false = fall through unchanged.
      */
     private boolean isCoarseMapTransferReplacedByFineCells(Invoke callSite, TaintTransfer transfer) {
-        if (mapClass == null || !callSite.getContainer().getDeclaringClass().isApplication()) {
+        if (!KeyFieldCells.hasContainerBridge(solver)) {
+            return false;
+        }
+        if (!callSite.getContainer().getDeclaringClass().isApplication()) {
             return false;
         }
         JMethod m = transfer.method();
-        if (!hierarchy.isSubclass(mapClass, m.getDeclaringClass())) {
-            return false;
-        }
-        int argCount = callSite.getInvokeExp().getArgCount();
-        if (argCount != 2) {
-            return false;
-        }
-        Var keyArg = callSite.getInvokeExp().getArg(0);
-        if (keyArg.isConst() && !(keyArg.getConstValue() instanceof pascal.taie.ir.exp.StringLiteral)) {
-            return false;
-        }
+        JClass decl = m.getDeclaringClass();
         String name = m.getName();
         IndexRef to = transfer.to();
-        // Suppress ONLY coarse Map.put/putIfAbsent (-> base) in app methods so normal Maps do not
-        // become whole-object tainted across keys (FineCellsPlugin handles per-(obj, key) put->get).
-        // Keep Map.get/getOrDefault (base -> result) intact so directly-tainted Map sources
-        // (e.g., @RequestBody Map / field Map sources) remain 100% sound.
-        return ("put".equals(name) || "putIfAbsent".equals(name))
-                && to.kind() == IndexRef.Kind.VAR
+        boolean targetsBase = (to.kind() == IndexRef.Kind.VAR || to.kind() == IndexRef.Kind.ELEMENT)
                 && to.index() == InvokeUtils.BASE;
+        if (!targetsBase) {
+            return false;
+        }
+        // Suppress coarse Map writes (-> base / base[*]) in app methods so normal Maps stay key-isolated
+        // (FineCellsPlugin handles per-(obj, key) put/putAll/copy; world-boundary Map.get reads remain sound).
+        if (mapClass != null && hierarchy.isSubclass(mapClass, decl)) {
+            if ("put".equals(name) || "putIfAbsent".equals(name) || "putAll".equals(name)
+                    || "merge".equals(name) || "computeIfAbsent".equals(name)
+                    || ("<init>".equals(name) && m.getParamCount() == 1)) {
+                return true;
+            }
+        }
+        // Suppress coarse Collection/List/Set writes (-> base / base[*]) in app methods so
+        // FineCellsPlugin owns per-instance container elements (eliminating cross-caller
+        // mixing on shared/singleton collections); external consumers & sinks read FineCells
+        // elements via KeyFieldCells.ContainerBridge.
+        if (collectionClass != null && hierarchy.isSubclass(collectionClass, decl)) {
+            if ("add".equals(name) || "addAll".equals(name) || "addFirst".equals(name)
+                    || "addLast".equals(name) || "set".equals(name) || "push".equals(name)
+                    || "offer".equals(name) || "offerFirst".equals(name) || "offerLast".equals(name)
+                    || "put".equals(name) || "putFirst".equals(name) || "putLast".equals(name)
+                    || "addElement".equals(name)
+                    || ("<init>".equals(name) && m.getParamCount() == 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isMapOrCollectionMethod(JMethod m) {
+        JClass decl = m.getDeclaringClass();
+        return (mapClass != null && hierarchy.isSubclass(mapClass, decl))
+                || (collectionClass != null && hierarchy.isSubclass(collectionClass, decl));
+    }
+
+    private boolean mayHoldContainerVar(Var var) {
+        if (var == null || var.getType() == null) {
+            return false;
+        }
+        String typeName = var.getType().getName();
+        JClass clz = hierarchy.getClass(typeName);
+        if (clz == null) {
+            return false;
+        }
+        return (collectionClass != null && hierarchy.isSubclass(collectionClass, clz))
+                || (mapClass != null && hierarchy.isSubclass(mapClass, clz))
+                || (iterableClass != null && hierarchy.isSubclass(iterableClass, clz));
     }
 
     private boolean tryKeyAwareDelivery(Context context, Invoke callSite,

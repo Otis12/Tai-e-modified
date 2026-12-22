@@ -2,9 +2,18 @@ package pascal.taie.analysis.pta.plugin.util;
 
 import pascal.taie.analysis.pta.core.cs.element.CSManager;
 import pascal.taie.analysis.pta.core.cs.element.CSObj;
+import pascal.taie.analysis.pta.core.cs.element.CSVar;
 import pascal.taie.analysis.pta.core.cs.element.MockPointer;
 import pascal.taie.analysis.pta.core.cs.element.PointerDescriptor;
+import pascal.taie.analysis.pta.core.heap.Obj;
 import pascal.taie.analysis.pta.core.solver.DefaultSolver;
+import pascal.taie.analysis.pta.core.solver.Solver;
+import pascal.taie.analysis.pta.core.solver.Transfer;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 import pascal.taie.ir.exp.InvokeExp;
 import pascal.taie.ir.exp.InvokeInstanceExp;
 import pascal.taie.ir.exp.StringLiteral;
@@ -113,6 +122,49 @@ public final class KeyFieldCells {
      * alias across the two channels even in principle.
      */
     public static final PointerDescriptor DTO_CELL_DESC = () -> "DtoFieldCell";
+
+    /**
+     * Cross-module bridge registered by FineCellsPlugin so Tai-e's TransferHandler
+     * and SinkHandler can read per-instance container elements (LOAD(o, top))
+     * without introducing a reverse package dependency from Tai-e to the detector.
+     */
+    public interface ContainerBridge {
+        void registerConsumer(CSVar fromContainer, CSVar toTarget, Transfer transfer);
+
+        Collection<Obj> getElementTaints(CSObj containerObj);
+    }
+
+    private static final Map<Solver, ContainerBridge> CONTAINER_BRIDGES =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    public static void registerContainerBridge(Solver solver, ContainerBridge bridge) {
+        if (solver != null && bridge != null) {
+            CONTAINER_BRIDGES.put(solver, bridge);
+        }
+    }
+
+    public static boolean hasContainerBridge(Solver solver) {
+        return solver != null && CONTAINER_BRIDGES.containsKey(solver);
+    }
+
+    public static void registerContainerConsumer(
+            Solver solver, CSVar fromContainer, CSVar toTarget, Transfer transfer) {
+        if (solver == null || fromContainer == null || toTarget == null) {
+            return;
+        }
+        ContainerBridge bridge = CONTAINER_BRIDGES.get(solver);
+        if (bridge != null) {
+            bridge.registerConsumer(fromContainer, toTarget, transfer);
+        }
+    }
+
+    public static Collection<Obj> getContainerElementTaints(Solver solver, CSObj containerObj) {
+        if (solver == null || containerObj == null) {
+            return List.of();
+        }
+        ContainerBridge bridge = CONTAINER_BRIDGES.get(solver);
+        return bridge == null ? List.of() : bridge.getElementTaints(containerObj);
+    }
 
     private KeyFieldCells() {
     }

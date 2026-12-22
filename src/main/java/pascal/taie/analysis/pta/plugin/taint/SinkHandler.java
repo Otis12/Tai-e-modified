@@ -32,6 +32,8 @@ import pascal.taie.analysis.pta.core.cs.element.InstanceField;
 import pascal.taie.analysis.pta.core.cs.element.Pointer;
 import pascal.taie.analysis.pta.core.heap.Obj;
 import pascal.taie.analysis.pta.plugin.util.InvokeUtils;
+import pascal.taie.analysis.pta.plugin.util.KeyFieldCells;
+import pascal.taie.language.classes.ClassHierarchy;
 import pascal.taie.ir.IR;
 import pascal.taie.ir.exp.InvokeDynamic;
 import pascal.taie.ir.exp.Var;
@@ -233,18 +235,33 @@ public class SinkHandler extends Handler {
         SinkPoint sinkPoint = new SinkPoint(sinkCall, indexRef, sink);
         // obtain objects to check for different IndexRef.Kind
         Set<Obj> objs = switch (indexRef.kind()) {
-            case VAR -> csManager.getCSVarsOf(arg)
-                    .stream()
-                    .flatMap(Pointer::objects)
-                    .map(CSObj::getObject)
-                    .collect(Collectors.toUnmodifiableSet());
-            case ARRAY, ELEMENT -> csManager.getCSVarsOf(arg)
-                    .stream()
-                    .flatMap(Pointer::objects)
-                    .map(csManager::getArrayIndex)
-                    .flatMap(ArrayIndex::objects)
-                    .map(CSObj::getObject)
-                    .collect(Collectors.toUnmodifiableSet());
+            case VAR -> {
+                Set<Obj> direct = new HashSet<>();
+                boolean containerArg = isContainerTypedVar(arg);
+                csManager.getCSVarsOf(arg).stream()
+                        .flatMap(Pointer::objects)
+                        .forEach(cso -> {
+                            direct.add(cso.getObject());
+                            if (containerArg) {
+                                direct.addAll(KeyFieldCells.getContainerElementTaints(solver, cso));
+                            }
+                        });
+                yield direct;
+            }
+            case ARRAY, ELEMENT -> {
+                Set<Obj> elemObjs = new HashSet<>();
+                csManager.getCSVarsOf(arg).stream()
+                        .flatMap(Pointer::objects)
+                        .forEach(cso -> {
+                            csManager.getArrayIndex(cso).objects()
+                                    .map(CSObj::getObject)
+                                    .forEach(elemObjs::add);
+                            if (indexRef.kind() == IndexRef.Kind.ELEMENT) {
+                                elemObjs.addAll(KeyFieldCells.getContainerElementTaints(solver, cso));
+                            }
+                        });
+                yield elemObjs;
+            }
             case FIELD -> csManager.getCSVarsOf(arg)
                     .stream()
                     .flatMap(Pointer::objects)
@@ -261,6 +278,23 @@ public class SinkHandler extends Handler {
                 .map(manager::getSourcePoint)
                 .map(sourcePoint -> new TaintFlow(sourcePoint, sinkPoint))
                 .collect(Collectors.toSet());
+    }
+
+    private boolean isContainerTypedVar(Var arg) {
+        if (arg == null || arg.getType() == null) {
+            return false;
+        }
+        ClassHierarchy hierarchy = World.get().getClassHierarchy();
+        JClass clz = hierarchy.getClass(arg.getType().getName());
+        if (clz == null) {
+            return false;
+        }
+        JClass col = hierarchy.getClass("java.util.Collection");
+        JClass map = hierarchy.getClass("java.util.Map");
+        JClass iter = hierarchy.getClass("java.lang.Iterable");
+        return (col != null && hierarchy.isSubclass(col, clz))
+                || (map != null && hierarchy.isSubclass(map, clz))
+                || (iter != null && hierarchy.isSubclass(iter, clz));
     }
 
     /**
