@@ -300,6 +300,11 @@ class SelectiveSelector implements ContextSelector {
     @Override
     public Context selectContext(CSCallSite callSite, JMethod callee) {
         if (isCSMethod.test(callee) || isCompactBeanCopyWrapper(callee) || isCompactBuilderFactory(callee)) {
+            CSMethod container = callSite.getContainer();
+            if (container != null && container.getMethod().equals(callee)
+                    && callSite.getContext().getLength() > 0) {
+                return callSite.getContext();
+            }
             return delegate.selectContext(callSite, callee);
         }
         return canInheritContext(callSite, callee)
@@ -310,6 +315,11 @@ class SelectiveSelector implements ContextSelector {
     @Override
     public Context selectContext(CSCallSite callSite, CSObj recv, JMethod callee) {
         if (isCSMethod.test(callee) || isCompactBeanCopyWrapper(callee) || isCompactBuilderFactory(callee)) {
+            CSMethod container = callSite.getContainer();
+            if (container != null && container.getMethod().equals(callee)
+                    && callSite.getContext().getLength() > 0) {
+                return callSite.getContext();
+            }
             return delegate.selectContext(callSite, recv, callee);
         }
         if (recv != null && recv.getContext().getLength() > 0 && isCompactPureAccessor(callee)) {
