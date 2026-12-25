@@ -34,6 +34,7 @@ import pascal.taie.analysis.pta.core.cs.element.CSMethod;
 import pascal.taie.analysis.pta.core.cs.element.CSObj;
 import pascal.taie.analysis.pta.core.cs.element.CSVar;
 import pascal.taie.analysis.pta.core.cs.element.MockPointer;
+import pascal.taie.analysis.pta.core.heap.Obj;
 import pascal.taie.analysis.pta.PointerAnalysis;
 import pascal.taie.analysis.pta.core.solver.PointerFlowEdge;
 import pascal.taie.analysis.pta.core.solver.Transfer;
@@ -627,6 +628,7 @@ public class TransferHandler extends OnFlyHandler {
         switch (info.kind()) {
             case VAR_TO_ARRAY -> {
                 baseObjs.objects()
+                        .filter(o -> !manager.isTaint(o.getObject()))
                         .map(csManager::getArrayIndex)
                         .forEach(arrayIndex ->
                                 solver.addPFGEdge(
@@ -637,6 +639,7 @@ public class TransferHandler extends OnFlyHandler {
             case VAR_TO_FIELD -> {
                 JField f = info.transfer().to().field();
                 baseObjs.objects()
+                        .filter(o -> !manager.isTaint(o.getObject()))
                         .map(o -> csManager.getInstanceField(o, f))
                         .forEach(oDotF ->
                                 solver.addPFGEdge(
@@ -646,6 +649,7 @@ public class TransferHandler extends OnFlyHandler {
             }
             case ARRAY_TO_VAR -> {
                 baseObjs.objects()
+                        .filter(o -> !manager.isTaint(o.getObject()))
                         .map(csManager::getArrayIndex)
                         .forEach(arrayIndex ->
                                 solver.addPFGEdge(
@@ -656,6 +660,7 @@ public class TransferHandler extends OnFlyHandler {
             case FIELD_TO_VAR -> {
                 JField f = info.transfer().from().field();
                 baseObjs.objects()
+                        .filter(o -> !manager.isTaint(o.getObject()))
                         .map(o -> csManager.getInstanceField(o, f))
                         .forEach(oDotF ->
                                 solver.addPFGEdge(
@@ -673,42 +678,54 @@ public class TransferHandler extends OnFlyHandler {
                 // transfer set (PointerFlowEdge.addTransfer) rather than
                 // duplicating the edge.
                 String key = info.cellKey();
-                baseObjs.objects().forEach(o -> {
-                    MockPointer cell =
-                            KeyFieldCells.cellOf(csManager, typeSystem, o, key);
-                    solver.addPFGEdge(
-                            new PointerFlowEdge(FlowKind.OTHER, cell, csVar),
-                            tf);
-                });
+                baseObjs.objects()
+                        .filter(o -> !manager.isTaint(o.getObject()))
+                        .forEach(o -> {
+                            MockPointer cell =
+                                    KeyFieldCells.cellOf(csManager, typeSystem, o, key);
+                            solver.addPFGEdge(
+                                    new PointerFlowEdge(FlowKind.OTHER, cell, csVar),
+                                    tf);
+                        });
             }
         }
     }
 
     public Transfer getTransferFunction(Type toType) {
-        return transferFunctions.computeIfAbsent(toType,
-                type -> ((edge, input) -> {
-                    PointsToSet newTaints = solver.makePointsToSet();
-                    input.objects()
-                            .map(CSObj::getObject)
-                            .filter(manager::isTaint)
-                            .map(manager::getSourcePoint)
-                            // typed-taint-filter：换型重制保留源类型标签（开关关
-                            // 时恒 null = 官方无标签身份）。标签经 SourcePoint →
-                            // Source 读回（源条目 taint-type）。
-                            .map(source -> manager.makeTaint(source, type,
-                                    typedTaintFilter
-                                            ? TypedTaintFilter.normalizeTag(
-                                                    source.source().taintType())
-                                            : null))
-                            .map(taint -> csManager.getCSObj(emptyContext, taint))
-                            .forEach(newTaints::addObject);
-                    if (edge instanceof TaintTransferEdge transferEdge) {
-                        TaintProvenanceDebug.logTransfer(
-                                transferEdge.getCallSite(), transferEdge.getTaintTransfer(),
-                                input, newTaints);
+        return transferFunctions.computeIfAbsent(toType, type -> {
+            Map<Obj, CSObj> reforgeCache = Maps.newMap();
+            return (edge, input) -> {
+                PointsToSet newTaints = solver.makePointsToSet();
+                for (CSObj csObj : input) {
+                    Obj obj = csObj.getObject();
+                    if (!manager.isTaint(obj)) {
+                        continue;
                     }
-                    return newTaints;
-                }));
+                    if (!typedTaintFilter
+                            && obj.getType().equals(type)
+                            && csObj.getContext().equals(emptyContext)) {
+                        newTaints.addObject(csObj);
+                        continue;
+                    }
+                    CSObj reforged = reforgeCache.computeIfAbsent(obj, o -> {
+                        SourcePoint source = manager.getSourcePoint(o);
+                        Obj taint = manager.makeTaint(source, type,
+                                typedTaintFilter && source.source() != null
+                                        ? TypedTaintFilter.normalizeTag(
+                                                source.source().taintType())
+                                        : null);
+                        return csManager.getCSObj(emptyContext, taint);
+                    });
+                    newTaints.addObject(reforged);
+                }
+                if (TaintProvenanceDebug.enabled() && edge instanceof TaintTransferEdge transferEdge) {
+                    TaintProvenanceDebug.logTransfer(
+                            transferEdge.getCallSite(), transferEdge.getTaintTransfer(),
+                            input, newTaints);
+                }
+                return newTaints;
+            };
+        });
     }
 
     private void logDirectTransfer(Invoke callSite, TaintTransfer transfer,
